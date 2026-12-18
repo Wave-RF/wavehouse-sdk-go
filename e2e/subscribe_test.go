@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -65,6 +66,29 @@ func subscribe(t *testing.T, c *wavehouse.Client, opts *wavehouse.SubscribeOptio
 	return sub
 }
 
+// warmUp inserts rows until one arrives on events. The server answers before it registers the stream
+// (WaveHouse#784), so a row sent at once can be missed; one that arrives proves the stream is registered.
+func warmUp(t *testing.T, events <-chan wavehouse.Event) {
+	t.Helper()
+	warm := uniqueName(t) + "-warm"
+	for tries := 1; ; tries++ {
+		require.LessOrEqual(t, tries, 40, "no warm-up row arrived")
+		ingest(t, eventRow(warm, 0))
+		wait := time.After(250 * time.Millisecond)
+		for waiting := true; waiting; {
+			select {
+			case ev := <-events:
+				if ev.Row()["name"] == warm {
+					t.Logf("first warm-up row arrived after %d inserts", tries)
+					return
+				}
+			case <-wait:
+				waiting = false
+			}
+		}
+	}
+}
+
 func TestSubscribeLive(t *testing.T) {
 	live := make(chan struct{}, 1)
 	sub := subscribe(t, newClient(t), &wavehouse.SubscribeOptions{OnState: func(s wavehouse.State) {
@@ -81,26 +105,7 @@ func TestSubscribeLive(t *testing.T) {
 		require.FailNow(t, "Subscribe returned before reporting StateLive")
 	}
 	events := pump(sub)
-
-	// The server answers before it registers the stream (WaveHouse#784), so rows sent at once can be
-	// missed. Insert warm-up rows until one arrives, which proves the stream is registered.
-	warm := uniqueName(t) + "-warm"
-	tries := 0
-	for arrived := false; !arrived; {
-		require.Less(t, tries, 40, "no warm-up row arrived")
-		tries++
-		ingest(t, eventRow(warm, 0))
-		wait := time.After(250 * time.Millisecond)
-		for waiting := true; waiting && !arrived; {
-			select {
-			case ev := <-events:
-				arrived = ev.Row()["name"] == warm
-			case <-wait:
-				waiting = false
-			}
-		}
-	}
-	t.Logf("first warm-up row arrived after %d inserts", tries)
+	warmUp(t, events)
 
 	name := uniqueName(t)
 	a, b := eventRow(name, 1.5), eventRow(name, 0)
@@ -147,32 +152,113 @@ func TestSubscribeSince(t *testing.T) {
 	got := collect(t, pump(sub), name, 2)
 	assert.Equal(t, json.Number("1"), got[0].Values[2])
 	assert.Equal(t, json.Number("2"), got[1].Values[2])
+	for _, ev := range got {
+		// A replay is not in timestamp order, so the server sends its rows without an id, and the
+		// stream had no resume point yet.
+		assert.Empty(t, ev.ID, "a replayed row's ID is the resume point in force")
+	}
 }
 
+// A checkpoint is a live row's ID. The server replays from it inclusively, so the rows before it
+// don't come back, and the checkpoint's own may.
 func TestSubscribeResume(t *testing.T) {
 	c := newClient(t)
 	name := uniqueName(t)
 	start := time.Now().Add(-time.Second)
+
+	first := subscribe(t, c, nil)
+	events := pump(first)
+	warmUp(t, events)
 	ingest(t, eventRow(name, 1))
 	ingest(t, eventRow(name, 2))
-
-	first := subscribe(t, c, &wavehouse.SubscribeOptions{Since: start})
-	got := collect(t, pump(first), name, 2)
+	got := collect(t, events, name, 2)
 	checkpoint := got[1].ID
+	require.NotEmpty(t, checkpoint, "a live row carries its own id")
 	require.NoError(t, first.Close())
 
 	ingest(t, eventRow(name, 3))
+	// Since would replay row 1: ResumeID has to win.
 	resumed := subscribe(t, c, &wavehouse.SubscribeOptions{ResumeID: checkpoint, Since: start})
-	events := pump(resumed)
+	events = pump(resumed)
 	var values []json.Number
 	for v := json.Number(""); v != "3"; {
 		v = collect(t, events, name, 1)[0].Values[2].(json.Number)
 		values = append(values, v)
 	}
-	// Row 1 is before the checkpoint and must not come back. Row 2 is the checkpoint itself: the server
-	// resumes by time, so it may come back (at-least-once), and the log says whether it did.
+	// Row 1 is before the checkpoint and must not come back. Row 2 is the checkpoint itself, so it
+	// may come back (at-least-once), and the log says whether it did.
 	assert.NotContains(t, values, json.Number("1"))
 	t.Logf("resumed from row 2's id, the stream delivered values %v", values)
+}
+
+// cutFirst lets a test cut the first stream's connection, as a proxy dropping it would, and records
+// the Last-Event-ID each connection sent.
+type cutFirst struct {
+	base http.RoundTripper
+	cut  chan struct{}
+	mu   sync.Mutex
+	ids  []string
+}
+
+func (c *cutFirst) RoundTrip(r *http.Request) (*http.Response, error) {
+	c.mu.Lock()
+	c.ids = append(c.ids, r.Header.Get("Last-Event-ID"))
+	first := len(c.ids) == 1
+	c.mu.Unlock()
+	res, err := c.base.RoundTrip(r)
+	if err == nil && first {
+		body := res.Body
+		go func() {
+			<-c.cut
+			_ = body.Close() // fails the read the subscription is blocked in
+		}()
+	}
+	return res, err
+}
+
+func (c *cutFirst) lastEventIDs() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.ids...)
+}
+
+// After a replay it sent whole, the server sends a resume point of its own, an id with no data. A
+// reconnect resumes from it, so it is not sent the replay again.
+func TestSubscribeResumesFromTheServersPoint(t *testing.T) {
+	name := uniqueName(t)
+	start := time.Now().Add(-time.Second)
+	ingest(t, eventRow(name, 1))
+	ingest(t, eventRow(name, 2))
+
+	tr := &cutFirst{base: http.DefaultTransport, cut: make(chan struct{})}
+	t.Cleanup(func() {
+		select {
+		case <-tr.cut:
+		default:
+			close(tr.cut)
+		}
+	})
+	c := newClient(t,
+		wavehouse.WithHTTPClient(&http.Client{Transport: tr}),
+		wavehouse.WithRetry(wavehouse.RetryPolicy{MaxAttempts: 2, MinBackoff: 2 * time.Second, MaxBackoff: 4 * time.Second}))
+	events := pump(subscribe(t, c, &wavehouse.SubscribeOptions{Since: start}))
+	collect(t, events, name, 2)
+	time.Sleep(time.Second) // the point follows the replay at once; give the SDK time to read it
+	close(tr.cut)
+	ingest(t, eventRow(name, 3)) // inside the 1.6s-2.4s backoff, after the point: the reconnect replays it
+
+	var values []json.Number
+	for v := json.Number(""); v != "3"; {
+		v = collect(t, events, name, 1)[0].Values[2].(json.Number)
+		values = append(values, v)
+	}
+	assert.Equal(t, []json.Number{"3"}, values, "the replay was sent again")
+	ids := tr.lastEventIDs()
+	require.GreaterOrEqual(t, len(ids), 2)
+	assert.Empty(t, ids[0])
+	point, err := time.Parse(time.RFC3339Nano, ids[1])
+	require.NoError(t, err, "the reconnect's Last-Event-ID")
+	assert.True(t, point.After(start), "the point %v is before the replay's start %v", point, start)
 }
 
 func TestSubscribeCloseEndsNext(t *testing.T) {
@@ -241,22 +327,7 @@ func TestSubscribeReconnectBeforeAnyEvent(t *testing.T) {
 func TestSubscribeEvents(t *testing.T) {
 	sub := subscribe(t, newClient(t), nil)
 	events := sub.Events()
-
-	// Warm up as TestSubscribeLive does, then check a named row through the channel.
-	warm := uniqueName(t) + "-warm"
-	for tries := 0; ; tries++ {
-		require.Less(t, tries, 40, "no warm-up row arrived")
-		ingest(t, eventRow(warm, 0))
-		select {
-		case ev := <-events:
-			if ev.Row()["name"] != warm {
-				continue
-			}
-		case <-time.After(250 * time.Millisecond):
-			continue
-		}
-		break
-	}
+	warmUp(t, events)
 	name := uniqueName(t)
 	ingest(t, eventRow(name, 3))
 	got := collect(t, events, name, 1)
