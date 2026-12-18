@@ -19,9 +19,11 @@ const maxIngestBody = 16 << 20
 
 // InsertResult is the server's per-record summary of one ingest call.
 type InsertResult struct {
-	Total     int `json:"total"`     // records read from the body
-	Succeeded int `json:"succeeded"` // records validated and published
-	Failed    int `json:"failed"`    // records rejected; see Records
+	Total int `json:"total"` // records read from the body
+	// Succeeded is the records validated and published, a repeated dedupe id
+	// included; an older server counts those in neither Succeeded nor Failed.
+	Succeeded int `json:"succeeded"`
+	Failed    int `json:"failed"` // records rejected; see Records
 	// Records holds one entry per record, in order. The server truncates it
 	// to the first 10,000 records of a very large batch; the counts above stay
 	// authoritative.
@@ -159,7 +161,7 @@ func (q *Query) ingest(ctx context.Context, body []byte) (*InsertResult, error) 
 		return nil, decodeError(r, err)
 	}
 	for i, rec := range out.Records {
-		// An older server marks a repeated dedupe id {"duplicate":true}, with neither ok nor an error: it was accepted.
+		// An older server marks a repeated dedupe id {"duplicate":true}, with neither ok nor an error: it was accepted, though not counted in Succeeded.
 		if !rec.OK && rec.Error == "" {
 			out.Records[i].OK = true
 		}
