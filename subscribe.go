@@ -68,8 +68,9 @@ type SubscribeOptions struct {
 	// server's ?since=, sent as RFC 3339 with nanoseconds) before the live
 	// ones. Zero streams live events only.
 	Since time.Time
-	// ResumeID resumes after a checkpoint: a previous [Event.ID], sent as the
-	// Last-Event-ID header. It wins over Since.
+	// ResumeID resumes from a checkpoint, a previous [Event.ID], sent as the
+	// Last-Event-ID header; the server replays from it inclusively, so events
+	// at that point can arrive again. It wins over Since.
 	ResumeID string
 	// Header adds headers to every connection of this subscription, over the
 	// client's [WithHeader] and [WithHeaderFunc] headers and under the SDK's
@@ -84,22 +85,25 @@ type SubscribeOptions struct {
 	// reports, never events or Close. StateClosed comes last, exactly once,
 	// and can come after Close has returned.
 	OnState func(State)
-	// OnDrop, when set, is called when a frame is skipped for good: one that
-	// failed twice at the same place, across a reconnect (see
+	// OnDrop, when set, is called once for each place where a frame is skipped
+	// for good: one that failed where a frame had failed before, across a
+	// reconnect, or a row whose schema frame was skipped (see
 	// [Client.Subscribe]). The error names the reason (a malformed frame, one
-	// over the size cap, a bad schema frame) and the frame's id when it has
-	// one, never its payload. It follows OnState's contract and shares its
-	// goroutine: called in order with the state reports, one call at a time,
-	// never under a lock of the SDK's, and a slow OnDrop delays only later
-	// reports, never events or Close.
+	// over the size cap, a bad or skipped schema frame) and the frame's id when
+	// it has one, never its payload. It follows OnState's contract and shares
+	// its goroutine: called in order with the state reports, one call at a
+	// time, never under a lock of the SDK's, and a slow OnDrop delays only
+	// later reports, never events or Close.
 	OnDrop func(err error)
 }
 
 // Event is one row streamed from a table.
 type Event struct {
-	// ID is the server's SSE id, the time it received the row. Pass it as
-	// SubscribeOptions.ResumeID to resume after this event. Rows ingested in
-	// one request share an ID.
+	// ID is the SSE id in force when the row arrived. A live row carries its
+	// own, the time the server received it, and rows ingested in one request
+	// share it. A replayed row carries none, so its ID is the point the
+	// stream resumed from, "" when there was none. Pass ID as
+	// SubscribeOptions.ResumeID to resume from it.
 	ID string
 	// Table is the table the row belongs to.
 	Table string
@@ -156,8 +160,8 @@ func (e Event) Decode(dst any) error {
 type Subscription struct {
 	c     *Client
 	table string
-	// since is where a connection with no event to resume from replays from:
-	// the caller's Since, else the start of the first live connection.
+	// since is where a connection with no resume point replays from: the
+	// caller's Since, else the start of the first live connection.
 	since time.Time
 	// header is the caller's SubscribeOptions.Header, copied.
 	header http.Header
@@ -175,12 +179,18 @@ type Subscription struct {
 	err error
 
 	// The reader goroutine's own.
+	// lastID is the resume point, sent as Last-Event-ID: a live event's id or
+	// the server's own point; "" until there is one.
 	lastID string
 	state  State
-	// failed is the last frame that could not be decoded, to tell a corrupted
-	// connection (the frame is fine on the next one) from a frame that is bad
-	// at the source.
-	failed *frameKey
+	// suspect is where a frame first failed to decode under the resume point,
+	// to tell a corrupted connection (the frame there is fine on the next one)
+	// from a frame that is bad at the source.
+	suspect *frameKey
+	// bad is where frames were skipped under the resume point. A failure there
+	// needs no reconnect and no report, but the frame there is still read: a
+	// replay can change between connections, so it may be a good one.
+	bad map[frameKey]struct{}
 	// retryFloor is the server's "retry:" request: a floor under every
 	// reconnect wait from then on.
 	retryFloor time.Duration
@@ -208,40 +218,63 @@ type Subscription struct {
 // Once connected, a dropped connection, a retryable status or a frame that
 // can't be decoded is retried without limit, waiting per the RetryPolicy's backoff (the
 // count starts over after a connection that delivered an event or stayed up
-// 30s), and resumes with Last-Event-ID set to the last event delivered. The
+// 30s), and resumes from the stream's resume point (below). The
 // token source and the header func ([WithTokenSource], [WithHeaderFunc]) are
 // called on every connect, and once a connection has been live, their errors
 // are retried like a transport error. RetryPolicy.AttemptTimeout bounds each
 // connect up to the server's response headers, and never an established
 // connection. A refusal for good, as above, ends the subscription with that
-// error in Err.
+// error in Err, with one exception. The server ends a stream when its token
+// expires and answers 401 to a reconnect that sends the expired token, which
+// a token source can still return at the very expiry, so a 401 on a
+// reconnect is retried once, after a backoff, with the token asked for again;
+// a second 401 before the stream is live again ends it. That needs something
+// to ask: a [WithTokenSource], or a [WithHeaderFunc] whose Authorization no
+// fixed token or operator key replaces (one that sets no Authorization costs
+// one extra retry). With a fixed token the first 401 ends it.
 //
 // A frame that can't be decoded (not JSON, over the 32 MiB cap, or a schema
 // frame that is malformed or names a column twice) usually means a corrupted
-// connection, so the first time the stream reconnects from the last delivered
-// event. If the same frame fails again at the same place after that reconnect,
-// it is bad at the source: it is skipped, the resume point moves past it, the
-// stream goes on over the same connection, and SubscribeOptions.OnDrop is
-// called with the reason and the frame's id, never its payload. A server's
-// "retry:" field is kept as a floor under every later reconnect wait.
+// connection. A frame's place is its kind and its count among frames of that
+// kind since the resume point, so a frame deep in a replay, which has no id,
+// has one too. The first time a frame fails at a place, the stream reconnects
+// from its resume point. A second failure at that place is taken for a frame
+// bad at the source: it is skipped, the stream goes on over the same
+// connection, and SubscribeOptions.OnDrop is called with the reason and the
+// frame's id when it has one, never its payload. The place is remembered, so
+// a later failure there is skipped without reconnecting or calling OnDrop. A
+// frame there that decodes is delivered as usual, since a replay can change
+// between connections. The places are forgotten when the resume point moves,
+// and a skipped frame with an id of its own moves it. A server's "retry:"
+// field is kept as a floor under every later reconnect wait.
 //
 // The server announces the column names in an "event: schema" frame and then
 // sends each row as a positional array; Subscribe zips them into an [Event].
 // A row whose length disagrees with the announced columns is dropped and the
-// connection reopened from the last delivered event, which makes the server
-// announce the columns again.
+// connection reopened from the resume point, which makes the server announce
+// the columns again. After a schema frame is skipped the columns are unknown,
+// so each row is skipped too, without a reconnect and with OnDrop called once
+// for its place, until a schema frame that decodes.
 //
-// Delivery is at-least-once across reconnects. A reconnect resumes from the
-// last delivered event; when none has been delivered yet, it replays from
-// Since or, without one, from the start of the first live connection (the
-// server's Date header, else the local clock less 5s), so rows ingested
-// while it reconnects are not lost. The server resumes by time, and every
-// row of one ingest request carries the same ID, so events at the resume
-// point can arrive twice. Dedupe on the row's own identity if that matters. Known server limitations: events published while a connection
-// opens can be missed (WaveHouse#784), and a same-length column change after
-// a gap-fill is not re-announced (WaveHouse#543). A consumer that falls far
-// behind stops the SDK reading, and the server then drops events for this
-// connection without telling it; keep Next moving.
+// Delivery is at-least-once across reconnects. A reconnect sends the
+// stream's resume point as Last-Event-ID: the id of the last live event
+// delivered, or a later point the server sends in a frame of its own, an id
+// with no data, as a stream opens with no point and after a replay it sent
+// whole. A replayed event carries no id, because a replay is not in timestamp
+// order, so it leaves the resume point where it was, and a stream that drops
+// in the middle of a replay is sent that replay again. Before there is a
+// resume point, a reconnect replays from Since or, without one, from the
+// start of the first live connection (the server's Date header, else the
+// local clock less 5s), so rows ingested while it reconnects are not lost.
+// The server replays from the resume point inclusively, and every row of one
+// ingest request carries the same ID, so events at the resume point can
+// arrive twice. Dedupe on the row's own identity if that matters.
+//
+// Known server limitations: events published while a connection opens can be
+// missed (WaveHouse#784), and a same-length column change after a gap-fill is
+// not re-announced (WaveHouse#543). A consumer that falls far behind stops the
+// SDK reading, and the server then drops events for this connection without
+// telling it; keep Next moving.
 func (c *Client) Subscribe(ctx context.Context, table string, opts *SubscribeOptions) (*Subscription, error) {
 	if table == "" {
 		return nil, errors.New("wavehouse: Subscribe: empty table name")
@@ -350,7 +383,8 @@ func (s *Subscription) run(ready chan<- error) {
 // notifier calls OnState and OnDrop on a goroutine of its own, in the order
 // they were pushed, so the reader, and Close waiting on it, never wait on the
 // caller's code. The queue is unbounded but grows by at most one state per
-// connection attempt, plus one entry per skipped frame.
+// connection attempt, plus one entry per skipped frame, which after a skipped
+// schema frame is every row.
 type notifier struct {
 	onState func(State)
 	onDrop  func(error)
@@ -422,10 +456,13 @@ func (s *Subscription) loop(ready chan<- error) (end error) {
 	s.setState(StateConnecting)
 	failures := 0
 	live := false
+	// reauth is whether a 401 has been retried since a connection last went live.
+	reauth := false
 	for {
 		res, err := s.connect() //nolint:bodyclose // consume closes it
 		if err == nil {
 			live = true
+			reauth = false
 			if s.since.IsZero() && s.lastID == "" {
 				s.since = connectionStart(res)
 			}
@@ -452,6 +489,13 @@ func (s *Subscription) loop(ready chan<- error) (end error) {
 			}
 			// A token source or header func that fails after the stream was live is a blip to ride out, not a refusal.
 			retryable := IsRetryable(err) || (live && (errors.Is(err, errTokenSource) || errors.Is(err, errHeaderFunc)))
+			// The server refuses a token that has expired, and a provider can hand back its cached one at the
+			// very expiry; asking again a backoff later may get a fresh one. A second 401 before the stream
+			// is live again is final, whatever failed in between.
+			if errors.Is(err, ErrUnauthorized) && live && !reauth && s.c.asksForCredential() {
+				reauth = true
+				retryable = true
+			}
 			if !retryable || (ready != nil && failures+1 >= s.c.retry.MaxAttempts) {
 				noteAttempts(err, failures+1)
 				return err
@@ -564,6 +608,9 @@ func isEventStream(contentType string) bool {
 // errNoSchema is a row that arrives before any schema frame.
 var errNoSchema = errors.New("row before the schema frame")
 
+// errSchemaSkipped is a row that arrives after a skipped schema frame.
+var errSchemaSkipped = errors.New("the schema frame for this row was skipped")
+
 // errArity is a row that doesn't match the announced columns.
 var errArity = errors.New("row length differs from the announced columns")
 
@@ -573,13 +620,16 @@ var (
 	errBadSchema      = errors.New("bad schema frame")
 )
 
-// frameKey is where an undecodable frame sat: after which delivered event
-// (the resume point), with which id, and how many frames of its kind came
-// between that event and it. A reconnect resumes at the same point, so the
-// same frame bad again has the same key; a corrupted connection does not.
+// frameKey is where a frame sat under the resume point: its kind and how many
+// frames of that kind came before it since the point. A reconnect resumes at
+// the same point, so a frame bad at the source usually fails at the same key
+// again, and a corrupted connection does not. Not always: rows written since,
+// or expired, shift a replay, so a key only says where frames have failed,
+// never that the frame there now is bad. A key means nothing under another
+// point, so the keys kept are dropped when the point moves.
 type frameKey struct {
-	resume, id, kind string
-	pos              int
+	kind string
+	pos  int
 }
 
 // frameError is a frame that was skipped. It names the reason and the id, never
@@ -599,26 +649,39 @@ func (e *frameError) Error() string {
 
 func (e *frameError) Unwrap() error { return e.reason }
 
-// frameFault handles a frame that can't be decoded, and reports whether to
-// skip it. The first time, it only records where the frame sat and returns
-// false: the connection is probably corrupt, and the reconnect resumes from
-// the last delivered event. If the frame fails again at the same place, it is
-// bad at the source, so it is skipped: the resume point moves to its id, if it
-// has one, and OnDrop hears of it.
-func (s *Subscription) frameFault(key frameKey, reason error) bool {
-	if s.failed == nil || *s.failed != key {
+// frameFault handles a frame that can't be decoded at key, and reports
+// whether to skip it. The first failure at a place only makes it the suspect
+// and returns false: the connection is probably corrupt, and the reconnect
+// resumes from the same point. A second failure there is taken for a frame bad
+// at the source, and dropped.
+func (s *Subscription) frameFault(key frameKey, id string, reason error) bool {
+	_, known := s.bad[key]
+	if !known && (s.suspect == nil || *s.suspect != key) {
 		k := key
-		s.failed = &k
+		s.suspect = &k
 		return false
 	}
-	s.failed = nil
-	if key.id != "" {
-		s.lastID = key.id
-	}
-	if s.notes != nil {
-		s.notes.push(note{drop: &frameError{reason: reason, id: key.id}})
-	}
+	s.drop(key, id, reason)
 	return true
+}
+
+// drop records that the frame at key is skipped. The first time at a place,
+// OnDrop hears of it with id, the frame's own id or "". The caller moves the
+// resume point past a skipped frame with an id.
+func (s *Subscription) drop(key frameKey, id string, reason error) {
+	if s.suspect != nil && *s.suspect == key {
+		s.suspect = nil
+	}
+	if _, known := s.bad[key]; known {
+		return
+	}
+	if s.bad == nil {
+		s.bad = map[frameKey]struct{}{}
+	}
+	s.bad[key] = struct{}{}
+	if s.notes != nil {
+		s.notes.push(note{drop: &frameError{reason: reason, id: id}})
+	}
 }
 
 // consume reads one connection until it ends, handing each row to the
@@ -634,53 +697,100 @@ func (s *Subscription) consume(res *http.Response) (delivered bool, err error) {
 	}()
 
 	rd := newSSEReader(res.Body, s.lastID)
+	// The latest announced columns. Without them, before the first schema frame
+	// or after a skipped one, a row can't be read.
 	var columns []string
-	haveSchema := false
-	// Frames of each kind seen since the last delivery or skip, for frameKey.
+	haveSchema, schemaSkipped := false, false
+	// Frames of each kind read since the resume point, for frameKey: a
+	// replay's frames carry no id, so their place in it is what tells them apart.
 	seen := map[string]int{}
+	// place is the key of the next frame of kind.
+	place := func(kind string) frameKey {
+		key := frameKey{kind: kind, pos: seen[kind]}
+		seen[kind]++
+		return key
+	}
+	// moveTo moves the resume point to id, a frame's own, and reports whether
+	// it moved. The server replays from a point inclusively, so the frame that
+	// moved it, of kind, is the first of its kind there.
+	moveTo := func(id, kind string) bool {
+		if id == "" || id == s.lastID {
+			return false
+		}
+		s.lastID = id
+		s.suspect, s.bad = nil, nil
+		seen = map[string]int{}
+		if kind != "" {
+			seen[kind] = 1
+		}
+		return true
+	}
+	// skip passes over a dropped frame. One with an id of its own moves the
+	// resume point to it, where a reconnect is sent it again first.
+	skip := func(f sseEvent, key frameKey) {
+		if f.ownID && moveTo(f.id, key.kind) {
+			s.bad = map[frameKey]struct{}{{kind: key.kind}: {}}
+		}
+	}
+	// decoded is a frame at key that read fine: one that failed there before was a corrupted connection.
+	decoded := func(f sseEvent, key frameKey) {
+		if s.suspect != nil && *s.suspect == key {
+			s.suspect = nil
+		}
+		// A replayed frame has no id of its own and leaves the resume point where it was.
+		if f.ownID {
+			moveTo(f.id, key.kind)
+		}
+	}
 	for {
 		f, err := rd.next()
 		if rd.retry > 0 {
 			s.retryFloor = rd.retry
 		}
-		if errors.Is(err, errSSETooLarge) {
-			key := frameKey{resume: s.lastID, id: f.id, kind: "message", pos: seen["message"]}
-			if !s.frameFault(key, errSSETooLarge) {
-				return delivered, err
-			}
-			seen = map[string]int{}
-			continue
-		}
-		if err != nil {
+		if err != nil && !errors.Is(err, errSSETooLarge) {
 			return delivered, err
 		}
 		switch f.event {
+		case "":
+			// The server's resume point: every row before it has been sent.
+			moveTo(f.id, "")
 		case "schema":
-			key := frameKey{resume: s.lastID, id: f.id, kind: "schema", pos: seen["schema"]}
-			seen["schema"]++
-			cols, err := decodeSchema(f.data)
+			key := place("schema")
+			if err == nil {
+				columns, err = decodeSchema(f.data)
+			}
 			if err != nil {
-				if !s.frameFault(key, err) {
+				if !s.frameFault(key, f.own(), err) {
 					return delivered, fmt.Errorf("schema frame: %w", err)
 				}
-				seen = map[string]int{}
+				// The rows after it are in columns it named, so the list before it would mislabel them.
+				columns, haveSchema, schemaSkipped = nil, false, true
+				skip(f, key)
 				continue
 			}
-			columns = cols
-			haveSchema = true
+			haveSchema, schemaSkipped = true, false
+			decoded(f, key)
 		case "message":
-			if !haveSchema {
-				// The server announces the columns before the first row of every connection.
-				return delivered, fmt.Errorf("data frame %s: %w", f.id, errNoSchema)
+			key := place("message")
+			if schemaSkipped {
+				// Not a reconnect: the schema frame has had its own, and came back bad.
+				s.drop(key, f.own(), errSchemaSkipped)
+				skip(f, key)
+				continue
 			}
-			key := frameKey{resume: s.lastID, id: f.id, kind: "message", pos: seen["message"]}
-			seen["message"]++
-			ev, err := decodeEvent(f, columns, s.table)
-			if errors.Is(err, errFrameMalformed) {
-				if !s.frameFault(key, err) {
+			var ev Event
+			if err == nil {
+				if !haveSchema {
+					// The server announces the columns before the first row of every connection.
+					return delivered, fmt.Errorf("data frame %s: %w", f.id, errNoSchema)
+				}
+				ev, err = decodeEvent(f, columns, s.table)
+			}
+			if errors.Is(err, errFrameMalformed) || errors.Is(err, errSSETooLarge) {
+				if !s.frameFault(key, f.own(), err) {
 					return delivered, fmt.Errorf("data frame %s: %w", f.id, err)
 				}
-				seen = map[string]int{}
+				skip(f, key)
 				continue
 			}
 			if err != nil {
@@ -693,11 +803,7 @@ func (s *Subscription) consume(res *http.Response) (delivered bool, err error) {
 				return delivered, s.ctx.Err()
 			}
 			delivered = true
-			s.failed = nil
-			seen = map[string]int{}
-			if ev.ID != "" {
-				s.lastID = ev.ID
-			}
+			decoded(f, key)
 		}
 	}
 }

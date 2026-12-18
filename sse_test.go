@@ -30,6 +30,8 @@ func readAllSSE(r io.Reader, lastID string) ([]sseEvent, error) {
 
 func TestSSEReader(t *testing.T) {
 	msg := func(data, id string) sseEvent { return sseEvent{event: "message", data: data, id: id} }
+	// own is a message that set its id itself.
+	own := func(data, id string) sseEvent { return sseEvent{event: "message", data: data, id: id, ownID: true} }
 	cases := map[string]struct {
 		in     string
 		lastID string
@@ -39,7 +41,17 @@ func TestSSEReader(t *testing.T) {
 			in: ": connected\n\nevent: schema\ndata: {\"columns\":[\"a\"]}\n\nid: t1\ndata: {\"row\":[1]}\n\n:\n\n",
 			want: []sseEvent{
 				{event: "schema", data: `{"columns":["a"]}`},
-				msg(`{"row":[1]}`, "t1"),
+				own(`{"row":[1]}`, "t1"),
+			},
+		},
+		"the server's resume point": {
+			in:     ": connected\n\nevent: schema\ndata: {}\n\nid: t0\n\ndata: r\n\nid: t1\ndata: l\n\n",
+			lastID: "seed",
+			want: []sseEvent{
+				{event: "schema", data: "{}", id: "seed"},
+				{id: "t0", ownID: true},
+				msg("r", "t0"),
+				own("l", "t1"),
 			},
 		},
 		"CRLF":                       {in: "data: a\r\n\r\ndata: b\r\n\r\n", want: []sseEvent{msg("a", ""), msg("b", "")}},
@@ -61,13 +73,17 @@ func TestSSEReader(t *testing.T) {
 		},
 		"the id persists and an empty one resets it": {
 			in:   "id: 1\ndata: a\n\ndata: b\n\nid\ndata: c\n\n",
-			want: []sseEvent{msg("a", "1"), msg("b", "1"), msg("c", "")},
+			want: []sseEvent{own("a", "1"), msg("b", "1"), own("c", "")},
 		},
 		"an id with NUL is ignored": {in: "id: 1\x002\ndata: a\n\n", lastID: "seed", want: []sseEvent{msg("a", "seed")}},
 		"the seed id carries over":  {in: "data: a\n\n", lastID: "seed", want: []sseEvent{msg("a", "seed")}},
-		"an id alone dispatches nothing but sticks": {
+		"an id alone is returned for its id, and sticks": {
 			in:   "id: 9\n\ndata: a\n\n",
-			want: []sseEvent{msg("a", "9")},
+			want: []sseEvent{{id: "9", ownID: true}, msg("a", "9")},
+		},
+		"an id with an event type and no data is an id alone": {
+			in:   "event: schema\nid: 9\n\n",
+			want: []sseEvent{{id: "9", ownID: true}},
 		},
 		"a leading BOM is skipped": {in: "\xEF\xBB\xBFdata: a\n\n", want: []sseEvent{msg("a", "")}},
 		"a trailing unterminated event is dropped": {
@@ -127,10 +143,22 @@ func TestSSEReaderBounds(t *testing.T) {
 	rd := newSSEReader(strings.NewReader("id: 7\ndata: "+strings.Repeat("x", 100)+"\n\nid: 8\ndata: ok\n\n"), "")
 	ev, err := rd.next()
 	require.ErrorIs(t, err, errSSETooLarge)
-	assert.Equal(t, "7", ev.id)
+	assert.Equal(t, sseEvent{event: "message", id: "7", ownID: true}, ev)
+	// One with no id of its own reports the id it carried over, as not its own.
+	ev, err = newSSEReader(strings.NewReader("data: "+strings.Repeat("x", 100)+"\nid: \x00\n\n"), "seed").next()
+	require.ErrorIs(t, err, errSSETooLarge)
+	assert.Equal(t, sseEvent{event: "message", id: "seed"}, ev)
+	// A type and an id that come after the data went over are still the frame's own, and the id sticks.
+	rd2 := newSSEReader(strings.NewReader("data: "+strings.Repeat("x", 100)+"\nid: 9\nevent: schema\n\ndata: next\n\n"), "seed")
+	ev, err = rd2.next()
+	require.ErrorIs(t, err, errSSETooLarge)
+	assert.Equal(t, sseEvent{event: "schema", id: "9", ownID: true}, ev)
+	ev, err = rd2.next()
+	require.NoError(t, err)
+	assert.Equal(t, sseEvent{event: "message", data: "next", id: "9"}, ev)
 	ev, err = rd.next()
 	require.NoError(t, err)
-	assert.Equal(t, sseEvent{event: "message", data: "ok", id: "8"}, ev)
+	assert.Equal(t, sseEvent{event: "message", data: "ok", id: "8", ownID: true}, ev)
 
 	// A single line past the cap and its slack ends the stream.
 	_, err = readAllSSE(strings.NewReader("data: "+strings.Repeat("x", 64+sseLineSlack+10)+"\n\n"), "")
