@@ -147,6 +147,9 @@ func TestSubscribeSince(t *testing.T) {
 	start := time.Now().Add(-time.Second)
 	ingest(t, eventRow(name, 1))
 	ingest(t, eventRow(name, 2))
+	// A row still waiting on the server's dedupe stage is never replayed: it arrives live, with an id.
+	// Once the rows are in ClickHouse they are only in the replay.
+	waitRows(t, newClient(t), name, 2)
 
 	sub := subscribe(t, newClient(t), &wavehouse.SubscribeOptions{Since: start})
 	got := collect(t, pump(sub), name, 2)
