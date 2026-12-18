@@ -160,6 +160,18 @@ func TestInsertRepeatedIDSucceeds(t *testing.T) {
 	assert.Equal(t, &InsertResult{Total: 2, Succeeded: 2, Records: []RecordResult{{Index: 1, OK: true}, {Index: 2, OK: true}}}, res)
 }
 
+// An older server marks a repeated dedupe id with "duplicate" alone, neither
+// ok nor an error. It accepted the record, so the record is OK.
+func TestInsertOlderServersDuplicateIsOK(t *testing.T) {
+	rec := newRecorder(t, reply(200, `{"total":3,"succeeded":1,"failed":1,"duplicates":1,"results":[
+		{"index":1,"ok":true},{"index":2,"duplicate":true},{"index":3,"error":"invalid json"}]}`))
+	res, err := rec.client(t).From("t").Insert(t.Context(), []map[string]string{{"event_id": "e1"}, {"event_id": "e1"}, {}})
+	var ie *InsertError
+	require.ErrorAs(t, err, &ie)
+	assert.Equal(t, []RecordResult{{Index: 3, Error: "invalid json"}}, ie.Failed)
+	assert.Equal(t, []RecordResult{{Index: 1, OK: true}, {Index: 2, OK: true}, {Index: 3, Error: "invalid json"}}, res.Records)
+}
+
 func TestInsertNDJSON(t *testing.T) {
 	rec := newRecorder(t, reply(200, `{"total":2,"succeeded":2}`))
 	q := rec.client(t).From("t")

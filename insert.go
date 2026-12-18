@@ -28,10 +28,10 @@ type InsertResult struct {
 	Records []RecordResult `json:"results"`
 }
 
-// RecordResult is the outcome of one record of a batch.
+// RecordResult is the outcome of one record of a batch: OK, or an Error.
 type RecordResult struct {
 	Index int    `json:"index"` // 1-based position in the body, as the server sends it
-	OK    bool   `json:"ok"`
+	OK    bool   `json:"ok"`    // the record was accepted; true whenever Error is ""
 	Error string `json:"error"` // why the record was rejected; "" otherwise
 }
 
@@ -157,6 +157,12 @@ func (q *Query) ingest(ctx context.Context, body []byte) (*InsertResult, error) 
 	var out InsertResult
 	if err := decodeJSON(res.body, &out); err != nil {
 		return nil, decodeError(r, err)
+	}
+	for i, rec := range out.Records {
+		// An older server marks a repeated dedupe id {"duplicate":true}, with neither ok nor an error: it was accepted.
+		if !rec.OK && rec.Error == "" {
+			out.Records[i].OK = true
+		}
 	}
 	if out.Failed > 0 {
 		ie := &InsertError{Count: out.Failed}
