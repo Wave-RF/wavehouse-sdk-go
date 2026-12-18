@@ -19,10 +19,9 @@ const maxIngestBody = 16 << 20
 
 // InsertResult is the server's per-record summary of one ingest call.
 type InsertResult struct {
-	Total      int `json:"total"`      // records read from the body
-	Succeeded  int `json:"succeeded"`  // records validated and published
-	Failed     int `json:"failed"`     // records rejected; see Records
-	Duplicates int `json:"duplicates"` // records skipped by dedupe, when the server has it enabled
+	Total     int `json:"total"`     // records read from the body
+	Succeeded int `json:"succeeded"` // records validated and published
+	Failed    int `json:"failed"`    // records rejected; see Records
 	// Records holds one entry per record, in order. The server truncates it
 	// to the first 10,000 records of a very large batch; the counts above stay
 	// authoritative.
@@ -31,10 +30,9 @@ type InsertResult struct {
 
 // RecordResult is the outcome of one record of a batch.
 type RecordResult struct {
-	Index     int    `json:"index"` // 1-based position in the body, as the server sends it
-	OK        bool   `json:"ok"`
-	Duplicate bool   `json:"duplicate"`
-	Error     string `json:"error"` // why the record was rejected; "" otherwise
+	Index int    `json:"index"` // 1-based position in the body, as the server sends it
+	OK    bool   `json:"ok"`
+	Error string `json:"error"` // why the record was rejected; "" otherwise
 }
 
 // InsertError is returned, together with the [*InsertResult], when the server
@@ -83,9 +81,11 @@ func (c *Client) From(table string) *Query {
 // (Select, Where, OrderBy, GroupBy, Limit, a time range or an aggregate) is an
 // error, returned before anything is sent.
 //
-// Ingest is at-least-once: a failed attempt is retried, and where the server
-// has dedupe configured an id field makes the retry exactly-once, reported in
-// InsertResult.Duplicates.
+// Ingest is at-least-once: a failed attempt is retried, so a record can be
+// published twice. Where the server has dedupe on and the rows carry its id
+// field, it writes each id once, dropping a repeat after it has answered: the
+// result counts the repeat as succeeded and does not say which records were
+// duplicates.
 func (q *Query) Insert(ctx context.Context, rows any) (*InsertResult, error) {
 	if q.table == "" {
 		return nil, errors.New("wavehouse: Insert: empty table name")
