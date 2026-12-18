@@ -229,6 +229,9 @@ func TestSubscribeResumesFromTheServersPoint(t *testing.T) {
 	start := time.Now().Add(-time.Second)
 	ingest(t, eventRow(name, 1))
 	ingest(t, eventRow(name, 2))
+	// Rows still on the live feed as the stream opens would also arrive live, each moving the resume
+	// point to its own id. Once they are in ClickHouse they are only in the replay.
+	waitRows(t, newClient(t), name, 2)
 
 	tr := &cutFirst{base: http.DefaultTransport, cut: make(chan struct{})}
 	t.Cleanup(func() {
@@ -250,7 +253,7 @@ func TestSubscribeResumesFromTheServersPoint(t *testing.T) {
 			}
 		}
 	}}))
-	collect(t, events, name, 2)
+	replayed := collect(t, events, name, 2)
 	time.Sleep(time.Second) // the point follows the replay at once; give the SDK time to read it
 	close(tr.cut)
 	select {
@@ -271,7 +274,9 @@ func TestSubscribeResumesFromTheServersPoint(t *testing.T) {
 	assert.Empty(t, ids[0])
 	point, err := time.Parse(time.RFC3339Nano, ids[1])
 	require.NoError(t, err, "the reconnect's Last-Event-ID")
-	assert.True(t, point.After(start), "the point %v is before the replay's start %v", point, start)
+	for _, ev := range replayed {
+		assert.True(t, point.After(ev.ReceivedAt), "the point %v is not after the replayed row of %v", point, ev.ReceivedAt)
+	}
 }
 
 func TestSubscribeCloseEndsNext(t *testing.T) {
