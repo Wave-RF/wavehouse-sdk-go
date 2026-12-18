@@ -361,3 +361,57 @@ func TestSubscribeUnknownTable(t *testing.T) {
 	require.NoError(t, sub.Close())
 	require.NoError(t, sub.Err())
 }
+
+// statuses records the status of each stream connect.
+type statuses struct {
+	base http.RoundTripper
+	mu   sync.Mutex
+	got  []int
+}
+
+func (s *statuses) RoundTrip(r *http.Request) (*http.Response, error) {
+	res, err := s.base.RoundTrip(r)
+	if err == nil && r.URL.Path == "/v1/stream" {
+		s.mu.Lock()
+		s.got = append(s.got, res.StatusCode)
+		s.mu.Unlock()
+	}
+	return res, err
+}
+
+func (s *statuses) list() []int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]int(nil), s.got...)
+}
+
+// The server ends a stream when its token expires, and refuses a reconnect that sends the same token
+// with 401. A token source that hands back its expired token once more is asked again after a backoff,
+// and the stream resumes.
+func TestSubscribeOutlivesItsToken(t *testing.T) {
+	if !stack.managed {
+		t.Skip("mints tokens with the managed server's secret")
+	}
+	short := mintToken("admin", 3*time.Second)
+	var calls atomic.Int32
+	source := func(context.Context) (string, error) {
+		// The first connect and the first reconnect, after the server ended the stream, get the short token.
+		if calls.Add(1) <= 2 {
+			return short, nil
+		}
+		return stack.adminToken, nil
+	}
+	tr := &statuses{base: http.DefaultTransport}
+	c, err := wavehouse.New(stack.url, wavehouse.WithTokenSource(source), wavehouse.WithHTTPClient(&http.Client{Transport: tr}))
+	require.NoError(t, err)
+	events := pump(subscribe(t, c, nil))
+	warmUp(t, events)
+
+	require.Eventually(t, func() bool { return len(tr.list()) >= 3 }, 20*time.Second, 100*time.Millisecond,
+		"the stream did not reconnect after its token expired")
+	assert.Equal(t, []int{200, 401, 200}, tr.list())
+	name := uniqueName(t)
+	ingest(t, eventRow(name, 1))
+	got := collect(t, events, name, 1)
+	assert.Equal(t, json.Number("1"), got[0].Values[2])
+}
