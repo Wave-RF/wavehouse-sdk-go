@@ -1262,3 +1262,92 @@ func TestSubscribeBadFrameInAReplayIsSkipped(t *testing.T) {
 		})
 	}
 }
+
+// A reconnect refused with 401 is retried once, after a backoff, with the
+// token asked for again: the server refuses an expired token, and a provider
+// can return its cached one at the very expiry.
+func TestSubscribeRetriesA401Once(t *testing.T) {
+	unauthorized := func(r *http.Request) *http.Response {
+		return fakeResponse(r, 401, `{"error":"token expired"}`)
+	}
+	for name, tc := range map[string]struct {
+		opt   Option
+		after []int // statuses of connects 2 on: 200 a stream that ends, else that status
+		conns int   // connects made before the subscription ends, or 0 if it doesn't
+	}{
+		"token source, renewed":        {opt: WithTokenSource(func(context.Context) (string, error) { return "tok", nil }), after: []int{401, 200, 401, 200}},
+		"token source, refused twice":  {opt: WithTokenSource(func(context.Context) (string, error) { return "tok", nil }), after: []int{401, 401}, conns: 3},
+		"not in a row":                 {opt: WithTokenSource(func(context.Context) (string, error) { return "tok", nil }), after: []int{401, 503, 401, 200}},
+		"header func":                  {opt: WithHeaderFunc(func(context.Context) (http.Header, error) { return nil, nil }), after: []int{401, 200}},
+		"fixed token":                  {opt: WithToken("tok"), after: []int{401}, conns: 2},
+		"fixed token over header func": {opt: optionsOf(WithToken("tok"), WithHeaderFunc(func(context.Context) (http.Header, error) { return nil, nil })), after: []int{401}, conns: 2},
+		"no credential":                {opt: WithUserAgent("x"), after: []int{401}, conns: 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, f := newFakeStream(t, func(n int, r *http.Request) (*http.Response, error) {
+					switch {
+					case n == 1:
+						return sseEnds(r, schemaFrame("a"), rowFrame(1, 1)), nil
+					case n-2 >= len(tc.after):
+						return sseOpen(r, schemaFrame("a"), rowFrame(n, n)), nil
+					case tc.after[n-2] == 401:
+						return unauthorized(r), nil
+					case tc.after[n-2] == 200:
+						return sseEnds(r, schemaFrame("a"), rowFrame(n, n)), nil
+					}
+					return fakeResponse(r, tc.after[n-2], ""), nil
+				}, tc.opt)
+				sub, err := c.Subscribe(t.Context(), "t", nil)
+				require.NoError(t, err)
+				defer func() { _ = sub.Close() }()
+
+				assert.Equal(t, ts(1), next(t, sub).ID)
+				if tc.conns > 0 {
+					assert.False(t, sub.Next())
+					require.ErrorIs(t, sub.Err(), ErrUnauthorized)
+					assert.Len(t, f.requests(), tc.conns)
+					return
+				}
+				// Every connect that was let in delivers its row.
+				last := len(tc.after) + 2
+				var want, got []string
+				for n, status := range tc.after {
+					if status == 200 {
+						want = append(want, ts(n+2))
+					}
+				}
+				want = append(want, ts(last))
+				for len(got) < len(want) {
+					got = append(got, next(t, sub).ID)
+				}
+				assert.Equal(t, want, got)
+				assert.Len(t, f.requests(), last)
+				// The retry after the first 401 waits the next backoff step, 1s ±20%.
+				assert.InDelta(t, float64(time.Second), float64(f.gap(2)), float64(200*time.Millisecond))
+			})
+		})
+	}
+}
+
+// optionsOf applies opts in order, as one Option.
+func optionsOf(opts ...Option) Option {
+	return func(o *options) {
+		for _, opt := range opts {
+			opt(o)
+		}
+	}
+}
+
+// The first connect is refused for good by a 401, token source or not: the
+// subscription was never live.
+func TestSubscribeFirst401IsFinal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, f := newFakeStream(t, func(_ int, r *http.Request) (*http.Response, error) {
+			return fakeResponse(r, 401, `{"error":"invalid token"}`), nil
+		}, WithTokenSource(func(context.Context) (string, error) { return "tok", nil }))
+		_, err := c.Subscribe(t.Context(), "t", nil)
+		require.ErrorIs(t, err, ErrUnauthorized)
+		assert.Len(t, f.requests(), 1)
+	})
+}

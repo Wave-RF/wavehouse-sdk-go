@@ -42,7 +42,9 @@ func WithToken(token string) Option {
 // WithTokenSource authenticates with a token fetched by fn. The contract:
 //
 //   - fn runs before every attempt, so a retry and each stream (re)connect
-//     call it again, and a token that changed in between is the one sent.
+//     call it again, and a token that changed in between is the one sent. A
+//     stream refused with 401 on a reconnect asks once more, after a
+//     backoff, before it gives up (see [Client.Subscribe]).
 //   - fn must be cheap. It sits on the path of every request, so caching,
 //     refreshing and de-duplicating concurrent refreshes are fn's job, not the
 //     SDK's.

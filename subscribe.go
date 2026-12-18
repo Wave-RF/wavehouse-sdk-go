@@ -219,7 +219,13 @@ type Subscription struct {
 // are retried like a transport error. RetryPolicy.AttemptTimeout bounds each
 // connect up to the server's response headers, and never an established
 // connection. A refusal for good, as above, ends the subscription with that
-// error in Err.
+// error in Err, with one exception. The server ends a stream when its token
+// expires and refuses a reconnect with that token with 401, and a token
+// source can return its cached token at the very expiry, so a 401 on a
+// reconnect is retried once, after a backoff, with the token asked for again;
+// a second 401 in a row ends the subscription. That needs something to ask: a
+// [WithTokenSource], or a [WithHeaderFunc] when no fixed token or operator key
+// replaces its Authorization. With a fixed token the first 401 ends it.
 //
 // A frame that can't be decoded (not JSON, over the 32 MiB cap, or a schema
 // frame that is malformed or names a column twice) usually means a corrupted
@@ -437,10 +443,13 @@ func (s *Subscription) loop(ready chan<- error) (end error) {
 	s.setState(StateConnecting)
 	failures := 0
 	live := false
+	// refused is whether the last connect was refused with 401.
+	refused := false
 	for {
 		res, err := s.connect() //nolint:bodyclose // consume closes it
 		if err == nil {
 			live = true
+			refused = false
 			if s.since.IsZero() && s.lastID == "" {
 				s.since = connectionStart(res)
 			}
@@ -467,6 +476,13 @@ func (s *Subscription) loop(ready chan<- error) (end error) {
 			}
 			// A token source or header func that fails after the stream was live is a blip to ride out, not a refusal.
 			retryable := IsRetryable(err) || (live && (errors.Is(err, errTokenSource) || errors.Is(err, errHeaderFunc)))
+			// The server refuses a token that has expired, and a provider can hand back its cached one at the
+			// very expiry; asking again a backoff later may get a fresh one. A second 401 in a row is final.
+			unauthorized := errors.Is(err, ErrUnauthorized)
+			if unauthorized && live && !refused && s.c.asksForCredential() {
+				retryable = true
+			}
+			refused = unauthorized
 			if !retryable || (ready != nil && failures+1 >= s.c.retry.MaxAttempts) {
 				noteAttempts(err, failures+1)
 				return err

@@ -273,6 +273,14 @@ func (c *Client) url(r *request) string {
 	return u
 }
 
+// asksForCredential reports whether each request asks for its credential
+// afresh, so a refused one may be followed by a different one: a token
+// source, or a header func when the SDK has no fixed credential to override
+// its Authorization.
+func (c *Client) asksForCredential() bool {
+	return c.tokenSource != nil || (c.headerFunc != nil && c.token == "" && c.operatorKey == "")
+}
+
 func (c *Client) authorization(ctx context.Context) (string, error) {
 	switch {
 	case c.operatorKey != "":
