@@ -241,10 +241,23 @@ func TestSubscribeResumesFromTheServersPoint(t *testing.T) {
 	c := newClient(t,
 		wavehouse.WithHTTPClient(&http.Client{Transport: tr}),
 		wavehouse.WithRetry(wavehouse.RetryPolicy{MaxAttempts: 2, MinBackoff: 2 * time.Second, MaxBackoff: 4 * time.Second}))
-	events := pump(subscribe(t, c, &wavehouse.SubscribeOptions{Since: start}))
+	reconnecting := make(chan struct{}, 1)
+	events := pump(subscribe(t, c, &wavehouse.SubscribeOptions{Since: start, OnState: func(s wavehouse.State) {
+		if s == wavehouse.StateReconnecting {
+			select {
+			case reconnecting <- struct{}{}:
+			default:
+			}
+		}
+	}}))
 	collect(t, events, name, 2)
 	time.Sleep(time.Second) // the point follows the replay at once; give the SDK time to read it
 	close(tr.cut)
+	select {
+	case <-reconnecting:
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "the cut connection never dropped")
+	}
 	ingest(t, eventRow(name, 3)) // inside the 1.6s-2.4s backoff, after the point: the reconnect replays it
 
 	var values []json.Number
