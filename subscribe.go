@@ -220,8 +220,8 @@ type Subscription struct {
 // connect up to the server's response headers, and never an established
 // connection. A refusal for good, as above, ends the subscription with that
 // error in Err, with one exception. The server ends a stream when its token
-// expires and refuses a reconnect with that token with 401, and a token
-// source can return its cached token at the very expiry, so a 401 on a
+// expires and answers 401 to a reconnect that sends the expired token, which
+// a token source can still return at the very expiry, so a 401 on a
 // reconnect is retried once, after a backoff, with the token asked for again;
 // a second 401 in a row ends the subscription. That needs something to ask: a
 // [WithTokenSource], or a [WithHeaderFunc] when no fixed token or operator key
