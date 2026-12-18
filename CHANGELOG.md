@@ -6,6 +6,12 @@
 
 - `InsertResult.Duplicates` and `RecordResult.Duplicate` are removed. The server now checks dedupe ids after it has answered the ingest request ([Wave-RF/WaveHouse#1023](https://github.com/Wave-RF/WaveHouse/pull/1023)), so it no longer says which records were duplicates: a repeated id is accepted, counted under `Succeeded`, and written once. Against a current server both fields were always zero.
 
+### Streaming
+
+- A stream takes the server's resume point, a frame with an `id:` and no `data:`, which the server sends as a stream opens with no point of its own and after a replay it sent whole ([Wave-RF/WaveHouse#1011](https://github.com/Wave-RF/WaveHouse/pull/1011)). It moves the point the next reconnect sends as `Last-Event-ID` and delivers no event, so a stream that has delivered no live event since a replay is no longer sent that whole replay again when it reconnects.
+- A frame that fails to decode again at the same place after a reconnect is recognized by its place counted from the resume point, so one deep in a replay, where no frame carries an id, is now skipped and reported to `OnDrop` instead of reconnecting each time the stream reaches it. A replayed row no longer moves the resume point, and `OnDrop` reports an id only for a frame that carried one.
+- `Event.ID` is documented as what it is: a live row's own id, or for a replayed row, which the server sends without one, the point the stream resumed from (`""` when there was none).
+
 ## [0.1.0] - 2026-11-17
 
 The first release. The SDK was imported from the `go-sdk` branch of WaveHouse ([Wave-RF/WaveHouse#434](https://github.com/Wave-RF/WaveHouse/pull/434)) and rewritten for the current server protocol; nothing of the pre-release API (`NewClient(Config)`, the namespace fields, the policy client, live queries) remains. Go 1.26 or newer; the runtime uses only the standard library.

@@ -25,11 +25,13 @@ var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
 // errSSETooLarge is an event whose data lines together exceed maxSSELine.
 var errSSETooLarge = errors.New("server-sent event exceeds 32 MiB")
 
-// sseEvent is one dispatched server-sent event.
+// sseEvent is one dispatched server-sent event, or a frame with an id and no
+// data, which dispatches nothing but sets the last event ID all the same.
 type sseEvent struct {
-	event string // "message" when the frame names none
+	event string // "message" when the frame names none; "" for an id with no data
 	data  string
 	id    string // the last event ID buffer at dispatch
+	ownID bool   // the frame set id itself; else id carried over from an earlier frame
 }
 
 // sseReader parses a text/event-stream body per the WHATWG HTML standard's
@@ -57,12 +59,14 @@ func newSSEReader(r io.Reader, lastID string) *sseReader {
 }
 
 // next returns the next event, io.EOF at the end of the body, or the read
-// error, bufio.ErrTooLong included. An event whose data exceeds the cap is
-// read to its end and reported as errSSETooLarge with the id it carried (the
-// reader is still usable); any other error ends the stream.
+// error, bufio.ErrTooLong included. A frame with an id field and no data
+// comes back as an event of type "", for its id. An event whose data exceeds
+// the cap is read to its end and reported as errSSETooLarge with the id it
+// carried (the reader is still usable); any other error ends the stream.
 func (r *sseReader) next() (sseEvent, error) {
 	var event string
 	var data strings.Builder
+	ownID := false
 	for r.sc.Scan() {
 		line := r.sc.Bytes()
 		if !r.started {
@@ -71,13 +75,17 @@ func (r *sseReader) next() (sseEvent, error) {
 		}
 		if len(line) == 0 {
 			if data.Len() == 0 {
+				if ownID {
+					// The server's resume point: the standard sets the source's last event ID even when there is no event.
+					return sseEvent{id: r.lastID, ownID: true}, nil
+				}
 				event = ""
 				continue
 			}
 			if event == "" {
 				event = "message"
 			}
-			return sseEvent{event: event, data: strings.TrimSuffix(data.String(), "\n"), id: r.lastID}, nil
+			return sseEvent{event: event, data: strings.TrimSuffix(data.String(), "\n"), id: r.lastID, ownID: ownID}, nil
 		}
 		if line[0] == ':' {
 			continue // a comment: the server's ": connected" and keepalives
@@ -89,13 +97,14 @@ func (r *sseReader) next() (sseEvent, error) {
 			event = string(value)
 		case "data":
 			if data.Len()+len(value)+1 > maxSSELine {
-				return r.skipEvent()
+				return r.skipEvent(ownID)
 			}
 			data.Write(value)
 			data.WriteByte('\n')
 		case "id":
 			if bytes.IndexByte(value, 0) < 0 {
 				r.lastID = string(value)
+				ownID = true
 			}
 		case "retry":
 			// Digits only, as the standard says; anything else is ignored.
@@ -111,8 +120,9 @@ func (r *sseReader) next() (sseEvent, error) {
 }
 
 // skipEvent reads on to the end of the current event, still honouring its id
-// and retry fields, and reports it as errSSETooLarge.
-func (r *sseReader) skipEvent() (sseEvent, error) {
+// field, and reports it as errSSETooLarge. ownID is whether the
+// event set its id before it overflowed.
+func (r *sseReader) skipEvent(ownID bool) (sseEvent, error) {
 	for r.sc.Scan() {
 		line := r.sc.Bytes()
 		if len(line) == 0 {
@@ -122,12 +132,13 @@ func (r *sseReader) skipEvent() (sseEvent, error) {
 		value = bytes.TrimPrefix(value, []byte(" "))
 		if string(field) == "id" && bytes.IndexByte(value, 0) < 0 {
 			r.lastID = string(value)
+			ownID = true
 		}
 	}
 	if err := r.sc.Err(); err != nil {
 		return sseEvent{}, err
 	}
-	return sseEvent{id: r.lastID}, errSSETooLarge
+	return sseEvent{id: r.lastID, ownID: ownID}, errSSETooLarge
 }
 
 // splitSSELines splits on CRLF, LF or CR without waiting for the byte after a

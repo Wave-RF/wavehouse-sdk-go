@@ -1167,3 +1167,98 @@ func TestSubscribeHonoursTheRetryField(t *testing.T) {
 		assert.GreaterOrEqual(t, f.gap(1), 5*time.Second)
 	})
 }
+
+// replayFrame is a replayed data frame: the server sends it with no id, since
+// a replay is not in timestamp order.
+func replayFrame(n int, values ...any) string {
+	b, _ := json.Marshal(values)
+	return fmt.Sprintf("data: {\"table_name\":\"t\",\"received_timestamp\":%q,\"row\":%s}\n\n", ts(n), b)
+}
+
+// resumeFrame is the server's resume point: an id with no data.
+func resumeFrame(n int) string { return "id: " + ts(n) + "\n\n" }
+
+// The server's resume point, an id with no data, moves the resume point
+// without delivering an event; a replayed row, with no id, never does.
+func TestSubscribeTakesTheResumePoint(t *testing.T) {
+	for name, opts := range map[string]*SubscribeOptions{
+		"after a replay": {Since: time.Date(2026, 11, 16, 15, 0, 0, 0, time.UTC)},
+		"as it opens":    nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, f := newFakeStream(t, func(n int, r *http.Request) (*http.Response, error) {
+					if n == 1 {
+						if opts == nil {
+							return sseEnds(r, ": connected\n\n", schemaFrame("a"), resumeFrame(5)), nil
+						}
+						return sseEnds(r, ": connected\n\n", schemaFrame("a"), replayFrame(1, 1), replayFrame(2, 2), resumeFrame(5)), nil
+					}
+					return sseOpen(r, schemaFrame("a"), rowFrame(6, 6)), nil
+				})
+				sub, err := c.Subscribe(t.Context(), "t", opts)
+				require.NoError(t, err)
+				defer func() { _ = sub.Close() }()
+
+				var got []Event
+				for {
+					ev := next(t, sub)
+					got = append(got, ev)
+					if ev.ID == ts(6) {
+						break
+					}
+				}
+				if opts != nil {
+					require.Len(t, got, 3)
+					for _, ev := range got[:2] {
+						assert.Empty(t, ev.ID, "a replayed row's ID is the resume point in force, none yet")
+					}
+				} else {
+					require.Len(t, got, 1, "the resume point delivered an event")
+				}
+				reqs := f.requests()
+				require.Len(t, reqs, 2)
+				assert.Equal(t, ts(5), reqs[1].Header.Get("Last-Event-ID"))
+				assert.Equal(t, "table=t", reqs[1].URL.RawQuery, "a reconnect with a resume point sends no since")
+			})
+		})
+	}
+}
+
+// A frame that fails again at the same place deep in a replay is skipped,
+// though neither it nor the replayed rows ahead of it carry an id: its place is
+// counted from the resume point.
+func TestSubscribeBadFrameInAReplayIsSkipped(t *testing.T) {
+	for name, opts := range map[string]SubscribeOptions{
+		"since":     {Since: time.Date(2026, 11, 16, 15, 0, 0, 0, time.UTC)},
+		"resume id": {ResumeID: ts(0)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var d drops
+				replay := []string{schemaFrame("a"), replayFrame(1, "one"), replayFrame(2, "two"), "data: {SECRET-PAYLOAD\n\n", replayFrame(4, "four")}
+				c, f := newFakeStream(t, func(_ int, r *http.Request) (*http.Response, error) {
+					return sseOpen(r, append(replay, resumeFrame(5), rowFrame(6, "six"))...), nil
+				})
+				opts.OnDrop = d.on
+				sub, err := c.Subscribe(t.Context(), "t", &opts)
+				require.NoError(t, err)
+				defer func() { _ = sub.Close() }()
+
+				var got []any
+				for len(got) < 5 {
+					got = append(got, next(t, sub).Values[0])
+				}
+				// The first connection stops at the bad frame; the second replays the rows ahead of it again.
+				assert.Equal(t, []any{"one", "two", "one", "two", "four"}, got)
+				assert.Equal(t, ts(6), next(t, sub).ID)
+				synctest.Wait()
+				require.Len(t, d.list(), 1)
+				assert.ErrorIs(t, d.list()[0], errFrameMalformed)
+				assert.Equal(t, "wavehouse: GET /v1/stream: skipped a frame: malformed JSON", d.list()[0].Error(),
+					"a replayed frame has no id of its own to report")
+				assert.Len(t, f.requests(), 2, "reconnected once, not again")
+			})
+		})
+	}
+}
