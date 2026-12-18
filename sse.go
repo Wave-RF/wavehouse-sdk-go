@@ -70,7 +70,8 @@ func newSSEReader(r io.Reader, lastID string) *sseReader {
 // error, bufio.ErrTooLong included. A frame with an id field and no data
 // comes back as an event of type "", for its id. An event whose data exceeds
 // the cap is read to its end and reported as errSSETooLarge with the id it
-// carried (the reader is still usable); any other error ends the stream.
+// and the type it carried (the reader is still usable); any other error ends
+// the stream.
 func (r *sseReader) next() (sseEvent, error) {
 	var event string
 	var data strings.Builder
@@ -105,7 +106,7 @@ func (r *sseReader) next() (sseEvent, error) {
 			event = string(value)
 		case "data":
 			if data.Len()+len(value)+1 > maxSSELine {
-				return r.skipEvent(ownID)
+				return r.skipEvent(event, ownID)
 			}
 			data.Write(value)
 			data.WriteByte('\n')
@@ -127,10 +128,10 @@ func (r *sseReader) next() (sseEvent, error) {
 	return sseEvent{}, io.EOF
 }
 
-// skipEvent reads on to the end of the current event, still honouring its id
-// field, and reports it as errSSETooLarge. ownID is whether the
-// event set its id before it overflowed.
-func (r *sseReader) skipEvent(ownID bool) (sseEvent, error) {
+// skipEvent reads on to the end of the current event, still honouring its
+// event and id fields, and reports it as errSSETooLarge. event and ownID are
+// the type it had named and whether it had set its id before it overflowed.
+func (r *sseReader) skipEvent(event string, ownID bool) (sseEvent, error) {
 	for r.sc.Scan() {
 		line := r.sc.Bytes()
 		if len(line) == 0 {
@@ -138,7 +139,10 @@ func (r *sseReader) skipEvent(ownID bool) (sseEvent, error) {
 		}
 		field, value, _ := bytes.Cut(line, []byte(":"))
 		value = bytes.TrimPrefix(value, []byte(" "))
-		if string(field) == "id" && bytes.IndexByte(value, 0) < 0 {
+		switch {
+		case string(field) == "event":
+			event = string(value)
+		case string(field) == "id" && bytes.IndexByte(value, 0) < 0:
 			r.lastID = string(value)
 			ownID = true
 		}
@@ -146,7 +150,10 @@ func (r *sseReader) skipEvent(ownID bool) (sseEvent, error) {
 	if err := r.sc.Err(); err != nil {
 		return sseEvent{}, err
 	}
-	return sseEvent{id: r.lastID, ownID: ownID}, errSSETooLarge
+	if event == "" {
+		event = "message"
+	}
+	return sseEvent{event: event, id: r.lastID, ownID: ownID}, errSSETooLarge
 }
 
 // splitSSELines splits on CRLF, LF or CR without waiting for the byte after a

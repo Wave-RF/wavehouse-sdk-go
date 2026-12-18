@@ -85,14 +85,15 @@ type SubscribeOptions struct {
 	// reports, never events or Close. StateClosed comes last, exactly once,
 	// and can come after Close has returned.
 	OnState func(State)
-	// OnDrop, when set, is called once for each frame skipped for good: one
-	// that failed twice at the same place, across a reconnect (see
+	// OnDrop, when set, is called once for each place where a frame is skipped
+	// for good: one that failed where a frame had failed before, across a
+	// reconnect, or a row whose schema frame was skipped (see
 	// [Client.Subscribe]). The error names the reason (a malformed frame, one
-	// over the size cap, a bad schema frame) and the frame's id when it has
-	// one, never its payload. It follows OnState's contract and shares its
-	// goroutine: called in order with the state reports, one call at a time,
-	// never under a lock of the SDK's, and a slow OnDrop delays only later
-	// reports, never events or Close.
+	// over the size cap, a bad or skipped schema frame) and the frame's id when
+	// it has one, never its payload. It follows OnState's contract and shares
+	// its goroutine: called in order with the state reports, one call at a
+	// time, never under a lock of the SDK's, and a slow OnDrop delays only
+	// later reports, never events or Close.
 	OnDrop func(err error)
 }
 
@@ -186,9 +187,9 @@ type Subscription struct {
 	// to tell a corrupted connection (the frame there is fine on the next one)
 	// from a frame that is bad at the source.
 	suspect *frameKey
-	// bad is where frames bad at the source were skipped under the resume
-	// point, so a reconnect sent the same replay skips them without another
-	// reconnect or report.
+	// bad is where frames were skipped under the resume point. A failure there
+	// needs no reconnect and no report, but the frame there is still read: a
+	// replay can change between connections, so it may be a good one.
 	bad map[frameKey]struct{}
 	// retryFloor is the server's "retry:" request: a floor under every
 	// reconnect wait from then on.
@@ -237,21 +238,23 @@ type Subscription struct {
 // connection. A frame's place is its kind and its count among frames of that
 // kind since the resume point, so a frame deep in a replay, which has no id,
 // has one too. The first time a frame fails at a place, the stream reconnects
-// from its resume point. A second failure at that place is a frame bad at the
-// source: it is skipped, the stream goes on over the same connection, and
-// SubscribeOptions.OnDrop is called once with the reason and the frame's id
-// when it has one, never its payload. The place is remembered, so a later
-// reconnect from the same resume point skips a frame that fails there again
-// without reconnecting or calling OnDrop. The places are forgotten when the
-// resume point moves, and a skipped frame with an id of its own moves it. A
-// server's "retry:" field is kept as a floor under every later reconnect
-// wait.
+// from its resume point. A second failure at that place is taken for a frame
+// bad at the source: it is skipped, the stream goes on over the same
+// connection, and SubscribeOptions.OnDrop is called with the reason and the
+// frame's id when it has one, never its payload. The place is remembered, so
+// a later failure there is skipped without reconnecting or calling OnDrop. A
+// frame there that decodes is delivered as usual, since a replay can change
+// between connections. The places are forgotten when the resume point moves,
+// and a skipped frame with an id of its own moves it. A server's "retry:"
+// field is kept as a floor under every later reconnect wait.
 //
 // The server announces the column names in an "event: schema" frame and then
 // sends each row as a positional array; Subscribe zips them into an [Event].
 // A row whose length disagrees with the announced columns is dropped and the
 // connection reopened from the resume point, which makes the server announce
-// the columns again.
+// the columns again. After a schema frame is skipped the columns are unknown,
+// so each row is skipped too, without a reconnect and with OnDrop called once
+// for its place, until a schema frame that decodes.
 //
 // Delivery is at-least-once across reconnects. A reconnect sends the
 // stream's resume point as Last-Event-ID: the id of the last live event
@@ -380,7 +383,8 @@ func (s *Subscription) run(ready chan<- error) {
 // notifier calls OnState and OnDrop on a goroutine of its own, in the order
 // they were pushed, so the reader, and Close waiting on it, never wait on the
 // caller's code. The queue is unbounded but grows by at most one state per
-// connection attempt, plus one entry per skipped frame.
+// connection attempt, plus one entry per skipped frame, which after a skipped
+// schema frame is every row.
 type notifier struct {
 	onState func(State)
 	onDrop  func(error)
@@ -604,6 +608,9 @@ func isEventStream(contentType string) bool {
 // errNoSchema is a row that arrives before any schema frame.
 var errNoSchema = errors.New("row before the schema frame")
 
+// errSchemaSkipped is a row that arrives after a skipped schema frame.
+var errSchemaSkipped = errors.New("the schema frame for this row was skipped")
+
 // errArity is a row that doesn't match the announced columns.
 var errArity = errors.New("row length differs from the announced columns")
 
@@ -615,9 +622,11 @@ var (
 
 // frameKey is where a frame sat under the resume point: its kind and how many
 // frames of that kind came before it since the point. A reconnect resumes at
-// the same point and is sent the same replay, so the same frame bad again has
-// the same key; a corrupted connection does not. A key means nothing under
-// another point, so the keys kept are dropped when the point moves.
+// the same point, so a frame bad at the source usually fails at the same key
+// again, and a corrupted connection does not. Not always: rows written since,
+// or expired, shift a replay, so a key only says where frames have failed,
+// never that the frame there now is bad. A key means nothing under another
+// point, so the keys kept are dropped when the point moves.
 type frameKey struct {
 	kind string
 	pos  int
@@ -643,20 +652,29 @@ func (e *frameError) Unwrap() error { return e.reason }
 // frameFault handles a frame that can't be decoded at key, and reports
 // whether to skip it. The first failure at a place only makes it the suspect
 // and returns false: the connection is probably corrupt, and the reconnect
-// resumes from the same point. A second failure there is a frame bad at the
-// source: it is skipped, OnDrop hears of it with id, the frame's own id or "",
-// and the place is kept, so a frame that fails there again is skipped
-// silently. The caller moves the resume point past a skipped frame with an id.
+// resumes from the same point. A second failure there is taken for a frame bad
+// at the source, and dropped.
 func (s *Subscription) frameFault(key frameKey, id string, reason error) bool {
-	if _, ok := s.bad[key]; ok {
-		return true
-	}
-	if s.suspect == nil || *s.suspect != key {
+	_, known := s.bad[key]
+	if !known && (s.suspect == nil || *s.suspect != key) {
 		k := key
 		s.suspect = &k
 		return false
 	}
-	s.suspect = nil
+	s.drop(key, id, reason)
+	return true
+}
+
+// drop records that the frame at key is skipped. The first time at a place,
+// OnDrop hears of it with id, the frame's own id or "". The caller moves the
+// resume point past a skipped frame with an id.
+func (s *Subscription) drop(key frameKey, id string, reason error) {
+	if s.suspect != nil && *s.suspect == key {
+		s.suspect = nil
+	}
+	if _, known := s.bad[key]; known {
+		return
+	}
 	if s.bad == nil {
 		s.bad = map[frameKey]struct{}{}
 	}
@@ -664,7 +682,6 @@ func (s *Subscription) frameFault(key frameKey, id string, reason error) bool {
 	if s.notes != nil {
 		s.notes.push(note{drop: &frameError{reason: reason, id: id}})
 	}
-	return true
 }
 
 // consume reads one connection until it ends, handing each row to the
@@ -680,8 +697,10 @@ func (s *Subscription) consume(res *http.Response) (delivered bool, err error) {
 	}()
 
 	rd := newSSEReader(res.Body, s.lastID)
+	// The latest announced columns. Without them, before the first schema frame
+	// or after a skipped one, a row can't be read.
 	var columns []string
-	haveSchema := false
+	haveSchema, schemaSkipped := false, false
 	// Frames of each kind read since the resume point, for frameKey: a
 	// replay's frames carry no id, so their place in it is what tells them apart.
 	seen := map[string]int{}
@@ -706,8 +725,8 @@ func (s *Subscription) consume(res *http.Response) (delivered bool, err error) {
 		}
 		return true
 	}
-	// skip passes over a frame bad at the source. One with an id of its own
-	// moves the resume point to it, where a reconnect is sent it again first.
+	// skip passes over a dropped frame. One with an id of its own moves the
+	// resume point to it, where a reconnect is sent it again first.
 	skip := func(f sseEvent, key frameKey) {
 		if f.ownID && moveTo(f.id, key.kind) {
 			s.bad = map[frameKey]struct{}{{kind: key.kind}: {}}
@@ -728,15 +747,7 @@ func (s *Subscription) consume(res *http.Response) (delivered bool, err error) {
 		if rd.retry > 0 {
 			s.retryFloor = rd.retry
 		}
-		if errors.Is(err, errSSETooLarge) {
-			key := place("message")
-			if !s.frameFault(key, f.own(), errSSETooLarge) {
-				return delivered, err
-			}
-			skip(f, key)
-			continue
-		}
-		if err != nil {
+		if err != nil && !errors.Is(err, errSSETooLarge) {
 			return delivered, err
 		}
 		switch f.event {
@@ -745,25 +756,37 @@ func (s *Subscription) consume(res *http.Response) (delivered bool, err error) {
 			moveTo(f.id, "")
 		case "schema":
 			key := place("schema")
-			cols, err := decodeSchema(f.data)
+			if err == nil {
+				columns, err = decodeSchema(f.data)
+			}
 			if err != nil {
 				if !s.frameFault(key, f.own(), err) {
 					return delivered, fmt.Errorf("schema frame: %w", err)
 				}
+				// The rows after it are in columns it named, so the list before it would mislabel them.
+				columns, haveSchema, schemaSkipped = nil, false, true
 				skip(f, key)
 				continue
 			}
-			columns = cols
-			haveSchema = true
+			haveSchema, schemaSkipped = true, false
 			decoded(f, key)
 		case "message":
-			if !haveSchema {
-				// The server announces the columns before the first row of every connection.
-				return delivered, fmt.Errorf("data frame %s: %w", f.id, errNoSchema)
-			}
 			key := place("message")
-			ev, err := decodeEvent(f, columns, s.table)
-			if errors.Is(err, errFrameMalformed) {
+			if schemaSkipped {
+				// Not a reconnect: the schema frame has had its own, and came back bad.
+				s.drop(key, f.own(), errSchemaSkipped)
+				skip(f, key)
+				continue
+			}
+			var ev Event
+			if err == nil {
+				if !haveSchema {
+					// The server announces the columns before the first row of every connection.
+					return delivered, fmt.Errorf("data frame %s: %w", f.id, errNoSchema)
+				}
+				ev, err = decodeEvent(f, columns, s.table)
+			}
+			if errors.Is(err, errFrameMalformed) || errors.Is(err, errSSETooLarge) {
 				if !s.frameFault(key, f.own(), err) {
 					return delivered, fmt.Errorf("data frame %s: %w", f.id, err)
 				}

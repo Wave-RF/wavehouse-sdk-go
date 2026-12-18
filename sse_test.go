@@ -143,16 +143,16 @@ func TestSSEReaderBounds(t *testing.T) {
 	rd := newSSEReader(strings.NewReader("id: 7\ndata: "+strings.Repeat("x", 100)+"\n\nid: 8\ndata: ok\n\n"), "")
 	ev, err := rd.next()
 	require.ErrorIs(t, err, errSSETooLarge)
-	assert.Equal(t, sseEvent{id: "7", ownID: true}, ev)
+	assert.Equal(t, sseEvent{event: "message", id: "7", ownID: true}, ev)
 	// One with no id of its own reports the id it carried over, as not its own.
 	ev, err = newSSEReader(strings.NewReader("data: "+strings.Repeat("x", 100)+"\nid: \x00\n\n"), "seed").next()
 	require.ErrorIs(t, err, errSSETooLarge)
-	assert.Equal(t, sseEvent{id: "seed"}, ev)
-	// An id that comes after the data went over is still the frame's own, and it sticks.
-	rd2 := newSSEReader(strings.NewReader("data: "+strings.Repeat("x", 100)+"\nid: 9\n\ndata: next\n\n"), "seed")
+	assert.Equal(t, sseEvent{event: "message", id: "seed"}, ev)
+	// A type and an id that come after the data went over are still the frame's own, and the id sticks.
+	rd2 := newSSEReader(strings.NewReader("data: "+strings.Repeat("x", 100)+"\nid: 9\nevent: schema\n\ndata: next\n\n"), "seed")
 	ev, err = rd2.next()
 	require.ErrorIs(t, err, errSSETooLarge)
-	assert.Equal(t, sseEvent{id: "9", ownID: true}, ev)
+	assert.Equal(t, sseEvent{event: "schema", id: "9", ownID: true}, ev)
 	ev, err = rd2.next()
 	require.NoError(t, err)
 	assert.Equal(t, sseEvent{event: "message", data: "next", id: "9"}, ev)
