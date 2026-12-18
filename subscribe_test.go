@@ -1050,23 +1050,34 @@ func badFrame(n int) string {
 	return fmt.Sprintf("id: %s\ndata: {SECRET-PAYLOAD\n\n", ts(n))
 }
 
+// badReplay is a replayed data frame that is not JSON: no id.
+const badReplay = "data: {SECRET-PAYLOAD\n\n"
+
+// values reads n events and returns each one's first value.
+func values(t *testing.T, sub *Subscription, n int) []any {
+	t.Helper()
+	var got []any
+	for range n {
+		got = append(got, next(t, sub).Values[0])
+	}
+	return got
+}
+
 // A bad frame that is fine after a reconnect was a corrupted connection: the
-// event arrives once and nothing is reported.
+// event arrives, in the replay, and nothing is reported.
 func TestSubscribeTransientBadFrameIsRetriedNotDropped(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var d drops
 		c, f := newFakeStream(t, func(n int, r *http.Request) (*http.Response, error) {
 			if n == 1 {
-				return sseOpen(r, schemaFrame("a"), rowFrame(1, "one"), badFrame(2)), nil
+				return sseOpen(r, schemaFrame("a"), resumeFrame(0), rowFrame(1, "one"), badFrame(2)), nil
 			}
-			return sseOpen(r, schemaFrame("a"), rowFrame(2, "two"), rowFrame(3, "three")), nil
+			return sseOpen(r, schemaFrame("a"), replayFrame(1, "one"), replayFrame(2, "two"), resumeFrame(3), rowFrame(4, "four")), nil
 		})
 		sub, err := c.Subscribe(t.Context(), "t", &SubscribeOptions{OnDrop: d.on})
 		require.NoError(t, err)
 		defer func() { _ = sub.Close() }()
-		for _, want := range []string{"one", "two", "three"} {
-			assert.Equal(t, []any{want}, next(t, sub).Values)
-		}
+		assert.Equal(t, []any{"one", "one", "two", "four"}, values(t, sub, 4))
 		synctest.Wait()
 		assert.Empty(t, d.list())
 		require.Len(t, f.requests(), 2)
@@ -1074,29 +1085,30 @@ func TestSubscribeTransientBadFrameIsRetriedNotDropped(t *testing.T) {
 	})
 }
 
-// A frame that fails again at the same place after a reconnect is skipped on
-// the same connection, once, and the next event is delivered.
+// A bad live frame comes back in the reconnect's replay without its id, after
+// the replayed copy of the row that moved the resume point. That row is the
+// first of its kind there, so the frame has the same place, and it is skipped
+// after one reconnect, once, and the next event is delivered.
 func TestSubscribePersistentBadFrameIsSkippedAfterOneReconnect(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var d drops
 		c, f := newFakeStream(t, func(n int, r *http.Request) (*http.Response, error) {
 			if n == 1 {
-				return sseOpen(r, schemaFrame("a"), rowFrame(1, "one"), badFrame(2), rowFrame(3, "three")), nil
+				return sseOpen(r, schemaFrame("a"), resumeFrame(0), rowFrame(1, "one"), badFrame(2), rowFrame(3, "three")), nil
 			}
-			return sseOpen(r, schemaFrame("a"), badFrame(2), rowFrame(3, "three"), rowFrame(4, "four")), nil
+			return sseOpen(r, schemaFrame("a"), replayFrame(1, "one"), badReplay, replayFrame(3, "three"), resumeFrame(4), rowFrame(5, "five")), nil
 		})
 		sub, err := c.Subscribe(t.Context(), "t", &SubscribeOptions{OnDrop: d.on})
 		require.NoError(t, err)
 		defer func() { _ = sub.Close() }()
-		assert.Equal(t, []any{"one"}, next(t, sub).Values)
-		assert.Equal(t, []any{"three"}, next(t, sub).Values)
-		assert.Equal(t, []any{"four"}, next(t, sub).Values)
+		assert.Equal(t, []any{"one", "one", "three", "five"}, values(t, sub, 4))
 		synctest.Wait()
 		require.Len(t, d.list(), 1)
 		assert.ErrorIs(t, d.list()[0], errFrameMalformed)
-		assert.Contains(t, d.list()[0].Error(), ts(2))
-		assert.NotContains(t, d.list()[0].Error(), "SECRET")
-		assert.Len(t, f.requests(), 2, "reconnected once, not again")
+		assert.Equal(t, "wavehouse: GET /v1/stream: skipped a frame: malformed JSON", d.list()[0].Error(),
+			"the replayed frame has no id of its own to report, and the payload is not quoted")
+		require.Len(t, f.requests(), 2, "reconnected once, not again")
+		assert.Equal(t, ts(1), f.requests()[1].Header.Get("Last-Event-ID"))
 	})
 }
 
@@ -1106,18 +1118,17 @@ func TestSubscribePersistentOversizeFrameIsSkipped(t *testing.T) {
 	t.Cleanup(func() { maxSSELine = old })
 	synctest.Test(t, func(t *testing.T) {
 		var d drops
-		big := fmt.Sprintf("id: %s\ndata: %s\n\n", ts(2), strings.Repeat("SECRET", 100))
+		big := "data: " + strings.Repeat("SECRET", 100) + "\n\n"
 		c, f := newFakeStream(t, func(n int, r *http.Request) (*http.Response, error) {
 			if n == 1 {
-				return sseOpen(r, schemaFrame("a"), rowFrame(1, "one"), big, rowFrame(3, "three")), nil
+				return sseOpen(r, schemaFrame("a"), resumeFrame(0), rowFrame(1, "one"), "id: "+ts(2)+"\n"+big, rowFrame(3, "three")), nil
 			}
-			return sseOpen(r, schemaFrame("a"), big, rowFrame(3, "three")), nil
+			return sseOpen(r, schemaFrame("a"), replayFrame(1, "one"), big, replayFrame(3, "three"), resumeFrame(4), rowFrame(5, "five")), nil
 		})
 		sub, err := c.Subscribe(t.Context(), "t", &SubscribeOptions{OnDrop: d.on})
 		require.NoError(t, err)
 		defer func() { _ = sub.Close() }()
-		assert.Equal(t, []any{"one"}, next(t, sub).Values)
-		assert.Equal(t, []any{"three"}, next(t, sub).Values)
+		assert.Equal(t, []any{"one", "one", "three", "five"}, values(t, sub, 4))
 		synctest.Wait()
 		require.Len(t, d.list(), 1)
 		assert.ErrorIs(t, d.list()[0], errSSETooLarge)
@@ -1132,17 +1143,17 @@ func TestSubscribeDuplicateColumnsIsABadSchemaFrame(t *testing.T) {
 		c, f := newFakeStream(t, func(n int, r *http.Request) (*http.Response, error) {
 			switch n {
 			case 1:
-				return sseOpen(r, schemaFrame("a"), rowFrame(1, "one"), schemaFrame("a", "a")), nil
+				return sseOpen(r, schemaFrame("a"), resumeFrame(0), rowFrame(1, "one"), schemaFrame("a", "a")), nil
 			case 2:
-				return sseOpen(r, schemaFrame("a", "a"), rowFrame(2, "x", "y")), nil
+				// Skipped, it leaves no columns to read the replay with.
+				return sseOpen(r, schemaFrame("a", "a"), replayFrame(1, "one", "one")), nil
 			}
-			return sseOpen(r, schemaFrame("a"), rowFrame(2, "two")), nil
+			return sseOpen(r, schemaFrame("a"), replayFrame(1, "one"), resumeFrame(2), rowFrame(3, "three")), nil
 		}, WithRetry(RetryPolicy{MinBackoff: time.Millisecond}))
 		sub, err := c.Subscribe(t.Context(), "t", &SubscribeOptions{OnDrop: d.on})
 		require.NoError(t, err)
 		defer func() { _ = sub.Close() }()
-		assert.Equal(t, []any{"one"}, next(t, sub).Values)
-		assert.Equal(t, []any{"two"}, next(t, sub).Values)
+		assert.Equal(t, []any{"one", "one", "three"}, values(t, sub, 3))
 		synctest.Wait()
 		require.Len(t, d.list(), 1)
 		assert.ErrorIs(t, d.list()[0], errBadSchema)
@@ -1225,10 +1236,16 @@ func TestSubscribeTakesTheResumePoint(t *testing.T) {
 	}
 }
 
-// A frame that fails again at the same place deep in a replay is skipped,
-// though neither it nor the replayed rows ahead of it carry an id: its place is
-// counted from the resume point.
-func TestSubscribeBadFrameInAReplayIsSkipped(t *testing.T) {
+// replayWithTwoBadFrames is a replay with two frames bad at the source.
+var replayWithTwoBadFrames = []string{
+	schemaFrame("a"), replayFrame(1, "one"), badReplay, replayFrame(3, "three"), badReplay, replayFrame(5, "five"),
+}
+
+// Two frames that fail deep in a replay are each skipped at their second
+// failure, though neither they nor the replayed rows ahead of them carry an
+// id: their places are counted from the resume point, and the first is
+// remembered, so it does not cost the second one's reconnect another.
+func TestSubscribeTwoBadFramesInAReplayAreSkipped(t *testing.T) {
 	for name, opts := range map[string]SubscribeOptions{
 		"since":     {Since: time.Date(2026, 11, 16, 15, 0, 0, 0, time.UTC)},
 		"resume id": {ResumeID: ts(0)},
@@ -1236,31 +1253,86 @@ func TestSubscribeBadFrameInAReplayIsSkipped(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var d drops
-				replay := []string{schemaFrame("a"), replayFrame(1, "one"), replayFrame(2, "two"), "data: {SECRET-PAYLOAD\n\n", replayFrame(4, "four")}
 				c, f := newFakeStream(t, func(_ int, r *http.Request) (*http.Response, error) {
-					return sseOpen(r, append(replay, resumeFrame(5), rowFrame(6, "six"))...), nil
+					return sseOpen(r, append(replayWithTwoBadFrames, resumeFrame(6), rowFrame(7, "seven"))...), nil
 				})
 				opts.OnDrop = d.on
 				sub, err := c.Subscribe(t.Context(), "t", &opts)
 				require.NoError(t, err)
 				defer func() { _ = sub.Close() }()
 
-				var got []any
-				for len(got) < 5 {
-					got = append(got, next(t, sub).Values[0])
-				}
-				// The first connection stops at the bad frame; the second replays the rows ahead of it again.
-				assert.Equal(t, []any{"one", "two", "one", "two", "four"}, got)
-				assert.Equal(t, ts(6), next(t, sub).ID)
+				// Each connection replays the rows ahead of the frame it stops at.
+				assert.Equal(t, []any{"one", "one", "three", "one", "three", "five"}, values(t, sub, 6))
+				assert.Equal(t, ts(7), next(t, sub).ID)
 				synctest.Wait()
-				require.Len(t, d.list(), 1)
-				assert.ErrorIs(t, d.list()[0], errFrameMalformed)
-				assert.Equal(t, "wavehouse: GET /v1/stream: skipped a frame: malformed JSON", d.list()[0].Error(),
-					"a replayed frame has no id of its own to report")
-				assert.Len(t, f.requests(), 2, "reconnected once, not again")
+				require.Len(t, d.list(), 2, "each frame reported once")
+				for _, err := range d.list() {
+					assert.ErrorIs(t, err, errFrameMalformed)
+					assert.Equal(t, "wavehouse: GET /v1/stream: skipped a frame: malformed JSON", err.Error(),
+						"a replayed frame has no id of its own to report")
+				}
+				assert.Len(t, f.requests(), 3, "two reconnects in all")
 			})
 		})
 	}
+}
+
+// A reconnect from an unchanged resume point, after frames there were
+// skipped, skips them on sight: no reconnect for them and no second report.
+func TestSubscribeKnownBadFramesAreSkippedOnSight(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var d drops
+		c, f := newFakeStream(t, func(n int, r *http.Request) (*http.Response, error) {
+			if n == 3 {
+				// Cut after the replay, before the server's resume point.
+				return sseEnds(r, replayWithTwoBadFrames...), nil
+			}
+			return sseOpen(r, append(replayWithTwoBadFrames, resumeFrame(6), rowFrame(7, "seven"))...), nil
+		})
+		sub, err := c.Subscribe(t.Context(), "t", &SubscribeOptions{ResumeID: ts(0), OnDrop: d.on})
+		require.NoError(t, err)
+		defer func() { _ = sub.Close() }()
+
+		assert.Equal(t, []any{"one", "one", "three", "one", "three", "five", "one", "three", "five"}, values(t, sub, 9))
+		assert.Equal(t, ts(7), next(t, sub).ID)
+		synctest.Wait()
+		assert.Len(t, d.list(), 2)
+		reqs := f.requests()
+		require.Len(t, reqs, 4, "the cut, and nothing more")
+		for _, r := range reqs {
+			assert.Equal(t, ts(0), r.Header.Get("Last-Event-ID"))
+		}
+	})
+}
+
+// A frame skipped with an id of its own moves the resume point to it. The
+// server replays from there inclusively, so it is sent again first, without
+// its id, and skipped on sight.
+func TestSubscribeSkippedFrameWithAnIDMovesThePoint(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var d drops
+		c, f := newFakeStream(t, func(n int, r *http.Request) (*http.Response, error) {
+			switch n {
+			case 1:
+				return sseOpen(r, schemaFrame("a"), resumeFrame(0), badFrame(1)), nil
+			case 2:
+				return sseEnds(r, schemaFrame("a"), badFrame(1)), nil
+			}
+			return sseOpen(r, schemaFrame("a"), badReplay, replayFrame(1, "one"), resumeFrame(2), rowFrame(3, "three")), nil
+		})
+		sub, err := c.Subscribe(t.Context(), "t", &SubscribeOptions{OnDrop: d.on})
+		require.NoError(t, err)
+		defer func() { _ = sub.Close() }()
+
+		assert.Equal(t, []any{"one", "three"}, values(t, sub, 2))
+		synctest.Wait()
+		require.Len(t, d.list(), 1)
+		assert.Contains(t, d.list()[0].Error(), "(id "+ts(1)+")")
+		reqs := f.requests()
+		require.Len(t, reqs, 3)
+		assert.Equal(t, ts(0), reqs[1].Header.Get("Last-Event-ID"))
+		assert.Equal(t, ts(1), reqs[2].Header.Get("Last-Event-ID"))
+	})
 }
 
 // A reconnect refused with 401 is retried once, after a backoff, with the

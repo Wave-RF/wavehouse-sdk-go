@@ -34,6 +34,14 @@ type sseEvent struct {
 	ownID bool   // the frame set id itself; else id carried over from an earlier frame
 }
 
+// own is the id the frame set itself, or "".
+func (e sseEvent) own() string {
+	if e.ownID {
+		return e.id
+	}
+	return ""
+}
+
 // sseReader parses a text/event-stream body per the WHATWG HTML standard's
 // "event stream interpretation": event, data, id and retry fields, comments,
 // CRLF, LF or CR line endings, and an unterminated final event discarded.
