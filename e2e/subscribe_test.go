@@ -173,9 +173,11 @@ func TestSubscribeResume(t *testing.T) {
 	events := pump(first)
 	warmUp(t, events)
 	ingest(t, eventRow(name, 1))
+	// The server replays by when its ingest queue took a row. The table has dedupe on, so without this
+	// wait row 1 can still be on the dedupe stage when row 2 is received, and be replayed with it.
+	collect(t, events, name, 1)
 	ingest(t, eventRow(name, 2))
-	got := collect(t, events, name, 2)
-	checkpoint := got[1].ID
+	checkpoint := collect(t, events, name, 1)[0].ID
 	require.NotEmpty(t, checkpoint, "a live row carries its own id")
 	require.NoError(t, first.Close())
 
