@@ -44,7 +44,8 @@ func WithToken(token string) Option {
 //   - fn runs before every attempt, so a retry and each stream (re)connect
 //     call it again, and a token that changed in between is the one sent. A
 //     stream refused with 401 on a reconnect asks once more, after a
-//     backoff, before it gives up (see [Client.Subscribe]).
+//     backoff; a second 401 before the stream is live again ends it (see
+//     [Client.Subscribe]).
 //   - fn must be cheap. It sits on the path of every request, so caching,
 //     refreshing and de-duplicating concurrent refreshes are fn's job, not the
 //     SDK's.
@@ -99,7 +100,10 @@ func WithHeader(key, value string) Option {
 // attempt, retries and each stream (re)connect included, must be cheap, and
 // does its own caching. An error from fn fails the attempt without sending
 // it, like a token source error: [Client.Subscribe] returns it from the first
-// connect and retries it once the stream has been live.
+// connect and retries it once the stream has been live. Without [WithToken]
+// or [WithOperatorKey], which would replace its Authorization, a stream
+// refused with 401 on a reconnect calls fn once more as it would a token
+// source, whether or not fn sets Authorization.
 //
 // A header from fn replaces the same header from [WithHeader], and a per-call
 // header ([Query.Header], [PipeCall.Header], [SQLCall.Header],

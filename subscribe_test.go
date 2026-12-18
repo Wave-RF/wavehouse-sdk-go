@@ -1275,13 +1275,13 @@ func TestSubscribeRetriesA401Once(t *testing.T) {
 		after []int // statuses of connects 2 on: 200 a stream that ends, else that status
 		conns int   // connects made before the subscription ends, or 0 if it doesn't
 	}{
-		"token source, renewed":        {opt: WithTokenSource(func(context.Context) (string, error) { return "tok", nil }), after: []int{401, 200, 401, 200}},
-		"token source, refused twice":  {opt: WithTokenSource(func(context.Context) (string, error) { return "tok", nil }), after: []int{401, 401}, conns: 3},
-		"not in a row":                 {opt: WithTokenSource(func(context.Context) (string, error) { return "tok", nil }), after: []int{401, 503, 401, 200}},
-		"header func":                  {opt: WithHeaderFunc(func(context.Context) (http.Header, error) { return nil, nil }), after: []int{401, 200}},
-		"fixed token":                  {opt: WithToken("tok"), after: []int{401}, conns: 2},
-		"fixed token over header func": {opt: optionsOf(WithToken("tok"), WithHeaderFunc(func(context.Context) (http.Header, error) { return nil, nil })), after: []int{401}, conns: 2},
-		"no credential":                {opt: WithUserAgent("x"), after: []int{401}, conns: 2},
+		"token source, renewed":         {opt: WithTokenSource(func(context.Context) (string, error) { return "tok", nil }), after: []int{401, 200, 401, 200}},
+		"token source, refused twice":   {opt: WithTokenSource(func(context.Context) (string, error) { return "tok", nil }), after: []int{401, 401}, conns: 3},
+		"a 503 between does not re-arm": {opt: WithTokenSource(func(context.Context) (string, error) { return "tok", nil }), after: []int{401, 503, 401}, conns: 4},
+		"header func":                   {opt: WithHeaderFunc(func(context.Context) (http.Header, error) { return nil, nil }), after: []int{401, 200}},
+		"fixed token":                   {opt: WithToken("tok"), after: []int{401}, conns: 2},
+		"fixed token over header func":  {opt: optionsOf(WithToken("tok"), WithHeaderFunc(func(context.Context) (http.Header, error) { return nil, nil })), after: []int{401}, conns: 2},
+		"no credential":                 {opt: WithUserAgent("x"), after: []int{401}, conns: 2},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

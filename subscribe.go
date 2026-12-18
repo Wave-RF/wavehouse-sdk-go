@@ -223,9 +223,10 @@ type Subscription struct {
 // expires and answers 401 to a reconnect that sends the expired token, which
 // a token source can still return at the very expiry, so a 401 on a
 // reconnect is retried once, after a backoff, with the token asked for again;
-// a second 401 in a row ends the subscription. That needs something to ask: a
-// [WithTokenSource], or a [WithHeaderFunc] when no fixed token or operator key
-// replaces its Authorization. With a fixed token the first 401 ends it.
+// a second 401 before the stream is live again ends it. That needs something
+// to ask: a [WithTokenSource], or a [WithHeaderFunc] whose Authorization no
+// fixed token or operator key replaces (one that sets no Authorization costs
+// one extra retry). With a fixed token the first 401 ends it.
 //
 // A frame that can't be decoded (not JSON, over the 32 MiB cap, or a schema
 // frame that is malformed or names a column twice) usually means a corrupted
@@ -443,13 +444,13 @@ func (s *Subscription) loop(ready chan<- error) (end error) {
 	s.setState(StateConnecting)
 	failures := 0
 	live := false
-	// refused is whether the last connect was refused with 401.
-	refused := false
+	// reauth is whether a 401 has been retried since a connection last went live.
+	reauth := false
 	for {
 		res, err := s.connect() //nolint:bodyclose // consume closes it
 		if err == nil {
 			live = true
-			refused = false
+			reauth = false
 			if s.since.IsZero() && s.lastID == "" {
 				s.since = connectionStart(res)
 			}
@@ -477,12 +478,12 @@ func (s *Subscription) loop(ready chan<- error) (end error) {
 			// A token source or header func that fails after the stream was live is a blip to ride out, not a refusal.
 			retryable := IsRetryable(err) || (live && (errors.Is(err, errTokenSource) || errors.Is(err, errHeaderFunc)))
 			// The server refuses a token that has expired, and a provider can hand back its cached one at the
-			// very expiry; asking again a backoff later may get a fresh one. A second 401 in a row is final.
-			unauthorized := errors.Is(err, ErrUnauthorized)
-			if unauthorized && live && !refused && s.c.asksForCredential() {
+			// very expiry; asking again a backoff later may get a fresh one. A second 401 before the stream
+			// is live again is final, whatever failed in between.
+			if errors.Is(err, ErrUnauthorized) && live && !reauth && s.c.asksForCredential() {
+				reauth = true
 				retryable = true
 			}
-			refused = unauthorized
 			if !retryable || (ready != nil && failures+1 >= s.c.retry.MaxAttempts) {
 				noteAttempts(err, failures+1)
 				return err
