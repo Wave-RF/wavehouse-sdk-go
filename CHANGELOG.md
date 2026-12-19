@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-19
+
+### Breaking
+
+- `InsertResult.Duplicates` and `RecordResult.Duplicate` are removed. The server now checks dedupe ids after it has answered the ingest request ([Wave-RF/WaveHouse#1023](https://github.com/Wave-RF/WaveHouse/pull/1023)), so it no longer says which records were duplicates: a repeated id is accepted, counted under `Succeeded`, and written once. Against a current server both fields were always zero. An older server's record marked only as a duplicate, which it had accepted, now comes back with `OK` set, so every record has `OK` or an `Error`; that server still doesn't count it under `Succeeded`.
+
+### Streaming
+
+- A stream takes the server's resume point, a frame with an `id:` and no `data:`, which the server sends as a stream opens with no point of its own and after a replay it sent whole ([Wave-RF/WaveHouse#1011](https://github.com/Wave-RF/WaveHouse/pull/1011)). It moves the point the next reconnect sends as `Last-Event-ID` and delivers no event, so a stream that has delivered no live event since a replay is no longer sent that whole replay again when it reconnects.
+- A frame that can't be decoded is known by its place: its kind and its count among frames of that kind since the resume point, where a frame that moved the point is the first of its kind. The first failure at a place reconnects. A second failure there skips the frame and reports it to `OnDrop`, once for the place, which is remembered: a later failure there is skipped without a reconnect or a report. A frame there that decodes is delivered, since a replay can change between connections, and the places are forgotten when the resume point moves. A bad frame deep in a replay, where no frame carries an id, is now skipped instead of reconnecting each time the stream reaches it, and a stream gets past several in one replay. A replayed row no longer moves the resume point, and `OnDrop` reports an id only for a frame that carried one.
+- After a schema frame is skipped, each row is skipped too and reported to `OnDrop`, once for its place, until a schema frame that decodes. Before, such a row was delivered under the earlier column names, or, on a connection with none, ended it, so the stream reconnected forever and delivered nothing.
+- A stream that has been live and is refused with `401` on a reconnect waits one backoff, asks for its credential again and retries once; a second `401` before the stream is live again ends it, whatever failed in between. The server now ends a stream when its token expires and refuses a reconnect with an expired token ([Wave-RF/WaveHouse#1030](https://github.com/Wave-RF/WaveHouse/pull/1030)), and a token source that returns its cached token at the very expiry no longer loses the stream. The credential is asked for again from a `WithTokenSource`, or from a `WithHeaderFunc` whose `Authorization` no fixed token or operator key replaces; a header func that sets no `Authorization` costs one extra retry before the `401` ends the stream. A fixed `WithToken` or operator key still ends the stream at the first `401`.
+- `Event.ID` is documented as what it is: a live row's own id, or for a replayed row, which the server sends without one, the point the stream resumed from (`""` when there was none).
+
 ## [0.1.0] - 2026-11-17
 
 The first release. The SDK was imported from the `go-sdk` branch of WaveHouse ([Wave-RF/WaveHouse#434](https://github.com/Wave-RF/WaveHouse/pull/434)) and rewritten for the current server protocol; nothing of the pre-release API (`NewClient(Config)`, the namespace fields, the policy client, live queries) remains. Go 1.26 or newer; the runtime uses only the standard library.

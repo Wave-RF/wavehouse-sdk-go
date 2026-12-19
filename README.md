@@ -65,7 +65,7 @@ The same client runs pipes (`wh.Pipe("top_pages").Param("limit", 10).Scan(ctx, &
 
 ## Authentication, headers and timeouts
 
-`WithToken` sends a fixed JWT. For one that expires, `WithTokenSource(fn)` calls `fn` **before every attempt**: each retry, and each stream connect, runs it again, so a refreshed token is the one sent. `fn` must be cheap; caching and refreshing are yours to do. `WithHeaderFunc(fn)` is the same contract for headers that rotate.
+`WithToken` sends a fixed JWT. For one that expires, `WithTokenSource(fn)` calls `fn` **before every attempt**: each retry, and each stream connect, runs it again, so a refreshed token is the one sent. `fn` must be cheap; caching and refreshing are yours to do. The server ends a stream when its token expires. If a reconnect is refused with `401`, the stream calls `fn` once more after a backoff; a second `401` before the stream is live again ends it, and with a fixed token the first one does. `WithHeaderFunc(fn)` is the same contract for headers that rotate.
 
 Headers layer, lowest to highest: `WithHeader`, `WithHeaderFunc`, the call's own `Header(key, value)` (on a query, a pipe call or a SQL call; `SubscribeOptions.Header` for a stream), then the SDK's own (Content-Type, Accept, User-Agent, and Authorization when a token or operator key is set; with neither, your own `Authorization` header is sent as given). A later layer replaces a key, case-insensitively, and never joins values.
 

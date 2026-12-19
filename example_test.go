@@ -360,7 +360,7 @@ func ExampleQuery_Insert() {
 	} else if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Println(res.Succeeded, "published,", res.Duplicates, "duplicates")
+	fmt.Println(res.Succeeded, "published")
 }
 
 func ExampleQuery_Scan() {

@@ -16,7 +16,7 @@ import (
 )
 
 func TestInsertSingleRowIsOneNDJSONLine(t *testing.T) {
-	rec := newRecorder(t, reply(200, `{"total":1,"succeeded":1,"failed":0,"duplicates":0,"results":[{"index":1,"ok":true}]}`))
+	rec := newRecorder(t, reply(200, `{"total":1,"succeeded":1,"failed":0,"results":[{"index":1,"ok":true}]}`))
 	res, err := rec.client(t).From("my table").Insert(t.Context(), map[string]any{"page": "/home", "n": 1})
 	require.NoError(t, err)
 	assert.Equal(t, &InsertResult{Total: 1, Succeeded: 1, Records: []RecordResult{{Index: 1, OK: true}}}, res)
@@ -123,18 +123,17 @@ func TestInsertBodyCap(t *testing.T) {
 }
 
 func TestInsertPartialFailure(t *testing.T) {
-	rec := newRecorder(t, reply(200, `{"total":4,"succeeded":1,"failed":2,"duplicates":1,"results":[
-		{"index":1,"duplicate":true},{"index":2,"ok":true},
+	rec := newRecorder(t, reply(200, `{"total":4,"succeeded":2,"failed":2,"results":[
+		{"index":1,"ok":true},{"index":2,"ok":true},
 		{"index":3,"error":"unknown column \"referrer\" for table \"clicks\""},{"index":4,"error":"invalid json"}]}`))
 	res, err := rec.client(t).From("clicks").Insert(t.Context(), []map[string]int{{}, {}, {}, {}})
 	require.Error(t, err)
-	// The result still comes back: 1 record was published.
+	// The result still comes back: 2 records were published.
 	require.NotNil(t, res)
 	assert.Equal(t, 4, res.Total)
-	assert.Equal(t, 1, res.Succeeded)
-	assert.Equal(t, 1, res.Duplicates)
+	assert.Equal(t, 2, res.Succeeded)
 	assert.Equal(t, []RecordResult{
-		{Index: 1, Duplicate: true},
+		{Index: 1, OK: true},
 		{Index: 2, OK: true},
 		{Index: 3, Error: `unknown column "referrer" for table "clicks"`},
 		{Index: 4, Error: "invalid json"},
@@ -152,12 +151,25 @@ func TestInsertErrorTruncatesItsMessage(t *testing.T) {
 	assert.Equal(t, "wavehouse: ingest: 9 records rejected; record 1: a; record 2: b; record 3: c; ...", e.Error())
 }
 
-func TestInsertDuplicates(t *testing.T) {
-	rec := newRecorder(t, reply(200, `{"total":2,"succeeded":1,"failed":0,"duplicates":1,"results":[{"index":1,"ok":true},{"index":2,"duplicate":true}]}`))
+// The server checks dedupe ids after it has answered, so a repeated id is
+// accepted like the first.
+func TestInsertRepeatedIDSucceeds(t *testing.T) {
+	rec := newRecorder(t, reply(200, `{"total":2,"succeeded":2,"failed":0,"results":[{"index":1,"ok":true},{"index":2,"ok":true}]}`))
 	res, err := rec.client(t).From("t").Insert(t.Context(), []map[string]string{{"event_id": "e1"}, {"event_id": "e1"}})
-	require.NoError(t, err, "a duplicate is not a failure")
-	assert.Equal(t, 1, res.Duplicates)
-	assert.True(t, res.Records[1].Duplicate)
+	require.NoError(t, err)
+	assert.Equal(t, &InsertResult{Total: 2, Succeeded: 2, Records: []RecordResult{{Index: 1, OK: true}, {Index: 2, OK: true}}}, res)
+}
+
+// An older server marks a repeated dedupe id with "duplicate" alone, neither
+// ok nor an error. It accepted the record, so the record is OK.
+func TestInsertOlderServersDuplicateIsOK(t *testing.T) {
+	rec := newRecorder(t, reply(200, `{"total":3,"succeeded":1,"failed":1,"duplicates":1,"results":[
+		{"index":1,"ok":true},{"index":2,"duplicate":true},{"index":3,"error":"invalid json"}]}`))
+	res, err := rec.client(t).From("t").Insert(t.Context(), []map[string]string{{"event_id": "e1"}, {"event_id": "e1"}, {}})
+	var ie *InsertError
+	require.ErrorAs(t, err, &ie)
+	assert.Equal(t, []RecordResult{{Index: 3, Error: "invalid json"}}, ie.Failed)
+	assert.Equal(t, []RecordResult{{Index: 1, OK: true}, {Index: 2, OK: true}, {Index: 3, Error: "invalid json"}}, res.Records)
 }
 
 func TestInsertNDJSON(t *testing.T) {
@@ -215,7 +227,7 @@ func TestInsertRetriesTransportErrors(t *testing.T) {
 			if len(bodies) == 1 {
 				return nil, errReset
 			}
-			return fakeResponse(r, 200, `{"total":1,"succeeded":1,"duplicates":0}`), nil
+			return fakeResponse(r, 200, `{"total":1,"succeeded":1}`), nil
 		})
 		res, err := c.From("t").Insert(t.Context(), map[string]int{"a": 1})
 		require.NoError(t, err)
