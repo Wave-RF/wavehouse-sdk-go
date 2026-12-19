@@ -266,6 +266,17 @@ func TestSubscribeResumesFromTheServersPoint(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		require.FailNow(t, "the cut connection never dropped")
 	}
+	// The first replay can send a row twice, when the row was being recorded as written as the replay
+	// ran. Those copies came before the reconnect, so they say nothing about where it resumed.
+	for drained := false; !drained; {
+		select {
+		case ev, ok := <-events:
+			require.True(t, ok, "the stream ended")
+			replayed = append(replayed, ev)
+		default:
+			drained = true
+		}
+	}
 	ingest(t, eventRow(name, 3)) // inside the 1.6s-2.4s backoff, after the point: the reconnect replays it
 
 	var values []json.Number
