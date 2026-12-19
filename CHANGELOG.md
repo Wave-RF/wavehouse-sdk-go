@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-19
+
 ### Breaking
 
 - `InsertResult.Duplicates` and `RecordResult.Duplicate` are removed. The server now checks dedupe ids after it has answered the ingest request ([Wave-RF/WaveHouse#1023](https://github.com/Wave-RF/WaveHouse/pull/1023)), so it no longer says which records were duplicates: a repeated id is accepted, counted under `Succeeded`, and written once. Against a current server both fields were always zero. An older server's record marked only as a duplicate, which it had accepted, now comes back with `OK` set, so every record has `OK` or an `Error`; that server still doesn't count it under `Succeeded`.
