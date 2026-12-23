@@ -132,7 +132,7 @@ func TestRowAccessorsClickHouseRendered(t *testing.T) {
 
 	dec, err := r.String("price")
 	require.NoError(t, err)
-	assert.Equal(t, "12345678901234567.0123456789", dec, "every digit, as the 0.2.x string kept them")
+	assert.Equal(t, "12345678901234567.0123456789", dec, "every digit, as the older string kept them")
 	df, err := r.Float64("price")
 	require.NoError(t, err)
 	assert.InDelta(t, 1.2345678901234567e16, df, 4)
@@ -156,7 +156,7 @@ func TestRowAccessorsClickHouseRendered(t *testing.T) {
 	// As strings ".000Z" < ".120Z" but "00Z" > ".120Z"; as times the scale doesn't matter.
 	trimmed, err := Row{"t": "2026-06-21T04:00:00Z"}.Time("t")
 	require.NoError(t, err)
-	assert.True(t, whole.Equal(trimmed), "0.2.x's trimmed spelling is the same instant")
+	assert.True(t, whole.Equal(trimmed), "the trimmed spelling is the same instant")
 	assert.True(t, trimmed.Before(frac))
 	assert.Greater(t, "2026-06-21T04:00:00Z", "2026-06-21T04:00:00.120Z", "which string order gets wrong")
 }

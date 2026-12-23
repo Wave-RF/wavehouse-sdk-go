@@ -61,20 +61,33 @@ func TestInsert(t *testing.T) {
 		waitRows(t, c, name, 3)
 	})
 
-	t.Run("duplicate dedupe id", func(t *testing.T) {
+	t.Run("repeated dedupe id", func(t *testing.T) {
 		name := uniqueName(t)
 		row := eventRow(name, 1)
 		first, err := c.From("e2e_events").Insert(t.Context(), row)
 		require.NoError(t, err)
 		assert.Equal(t, 1, first.Succeeded)
 
+		// The server checks the id after it has answered, so the repeat is accepted like the first.
 		again, err := c.From("e2e_events").Insert(t.Context(), []map[string]any{row, eventRow(name, 2)})
-		require.NoError(t, err, "a duplicate is not a failure")
-		assert.Equal(t, 1, again.Duplicates)
-		assert.Equal(t, 1, again.Succeeded)
-		assert.True(t, again.Records[0].Duplicate)
-		assert.True(t, again.Records[1].OK)
-		waitRows(t, c, name, 2)
+		require.NoError(t, err)
+		assert.Equal(t, 2, again.Succeeded)
+		assert.Equal(t, []wavehouse.RecordResult{{Index: 1, OK: true}, {Index: 2, OK: true}}, again.Records)
+		// Ids are checked in order, so a repeat that got through lands no later than the row after it.
+		var values []json.Number
+		require.Eventually(t, func() bool {
+			rows, err := c.From("e2e_events").Select("value").Where("name", wavehouse.Eq, name).
+				OrderBy("value", wavehouse.Asc).Fetch(t.Context())
+			if err != nil {
+				return false
+			}
+			values = values[:0]
+			for _, r := range rows {
+				values = append(values, r["value"].(json.Number))
+			}
+			return slices.Contains(values, json.Number("2"))
+		}, 30*time.Second, 200*time.Millisecond, "the second row never reached ClickHouse")
+		assert.Equal(t, []json.Number{"1", "2"}, values, "the repeated id was written once")
 	})
 
 	t.Run("rejected record", func(t *testing.T) {
@@ -279,7 +292,7 @@ func TestQueryNumbers(t *testing.T) {
 	type number struct {
 		Big    uint64      `json:"big"`
 		Signed int64       `json:"signed"`
-		Price  json.Number `json:"price"` // reads a Decimal as a 0.2.x server's string or a newer one's number
+		Price  json.Number `json:"price"` // reads a Decimal as a 0.3.0 or older server's string or a newer one's number
 	}
 	var rows []number
 	require.Eventually(t, func() bool {
@@ -339,12 +352,12 @@ func TestRowAccessors(t *testing.T) {
 	assert.WithinDuration(t, time.Now(), ts, 5*time.Minute)
 }
 
-// TestFloatNonFinite round-trips a NaN and both infinities through Insert and Scan. A 0.2.x
+// TestFloatNonFinite round-trips a NaN and both infinities through Insert and Scan. A 0.3.0 or older
 // server answers a query holding one with a 500; from Wave-RF/WaveHouse#882 on it renders
 // them as "nan", "inf" and "-inf".
 func TestFloatNonFinite(t *testing.T) {
 	if !stack.clickhouseRows {
-		t.Skip("a 0.2.x server can't render a NaN or an infinity")
+		t.Skip("a 0.3.0 or older server can't render a NaN or an infinity")
 	}
 	c := newClient(t)
 	name := uniqueName(t)

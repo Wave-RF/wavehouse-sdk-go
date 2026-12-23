@@ -360,7 +360,7 @@ func (q *Query) request() (*request, error) {
 //
 //   - UInt64 and Int64 are JSON numbers, so a uint64 or int64 field is exact.
 //   - A Decimal is a JSON number from Wave-RF/WaveHouse#882 on and a JSON
-//     string on a 0.2.x server. A [encoding/json.Number] field reads both and
+//     string on a 0.3.0 or older server. A [encoding/json.Number] field reads both and
 //     keeps every digit; a string field, or the `json:",string"` tag, reads
 //     only the string.
 //   - A Float32 or Float64 NaN or infinity is the string "nan", "inf" or
@@ -368,7 +368,7 @@ func (q *Query) request() (*request, error) {
 //     column that can hold one a [Float] field.
 //   - A DateTime or DateTime64 fits a [time.Time] field. A Date or Date32 is
 //     "2026-06-21" from Wave-RF/WaveHouse#882 on, which a time.Time field
-//     refuses (0.2.x sent "2026-06-21T00:00:00Z"): give it a string field, or
+//     refuses (0.3.0 and older sent "2026-06-21T00:00:00Z"): give it a string field, or
 //     read it with [Row.Time], which takes both.
 //
 // Scan is a read: a transport error or a retryable [*APIError] is retried. A

@@ -38,7 +38,7 @@ var stack struct {
 	managed bool
 	// clickhouseRows is true for a server that validates ingest with ClickHouse's own
 	// parser and sends rows as ClickHouse renders them (Wave-RF/WaveHouse#882), false for
-	// a 0.2.x one. Set by probeServer; tests that see the difference assert each side.
+	// a 0.3.0 or older one. Set by probeServer; tests that see the difference assert each side.
 	clickhouseRows bool
 }
 
@@ -205,7 +205,7 @@ var fixtureDDL = []string{
 		value    Float64,
 		ts       DateTime64(3) DEFAULT now64(3)
 	) ENGINE = MergeTree ORDER BY (name, ts)`,
-	// 64-bit integers past 2^53 and a Decimal: a JSON string from a 0.2.x server, a number from Wave-RF/WaveHouse#882 on.
+	// 64-bit integers past 2^53 and a Decimal: a JSON string from a 0.3.0 or older server, a number from Wave-RF/WaveHouse#882 on.
 	`CREATE TABLE IF NOT EXISTS e2e_numbers (
 		event_id String,
 		big      UInt64,
@@ -273,7 +273,7 @@ func adminCall(ctx context.Context, method, path string, body any) error {
 
 // probeServer sets stack.clickhouseRows from how the server answers one record naming a
 // column e2e_events lacks: refused whole with ClickHouse's code 117 by a server that parses
-// ingest with ClickHouse (Wave-RF/WaveHouse#882), rejected on its own in a 200 by a 0.2.x
+// ingest with ClickHouse (Wave-RF/WaveHouse#882), rejected on its own in a 200 by a 0.3.0 or older
 // one. Neither publishes anything. Any other answer fails the run.
 func probeServer(ctx context.Context) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, stack.url+"/v1/ingest?table=e2e_events",

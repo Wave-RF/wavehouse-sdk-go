@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-Ready for the server behaviour of [Wave-RF/WaveHouse#882](https://github.com/Wave-RF/WaveHouse/pull/882), which validates ingest with ClickHouse's own parser and sends rows as ClickHouse renders them. Everything here also works against a 0.2.x server.
+Ready for the server behaviour of [Wave-RF/WaveHouse#882](https://github.com/Wave-RF/WaveHouse/pull/882), which validates ingest with ClickHouse's own parser and sends rows as ClickHouse renders them. Everything here also works against a 0.3.0 or older server.
 
 ### Added
 
@@ -11,9 +11,23 @@ Ready for the server behaviour of [Wave-RF/WaveHouse#882](https://github.com/Wav
 
 ### Changed
 
-- The docs say which struct field types read every server's rows, and the live tests now hold to them. A Decimal goes into a `json.Number`, which reads the number newer servers send as well as the string a 0.2.x server sends; the advice to use a `string` field or the `json:",string"` tag fit only 0.2.x. A Date or Date32 is `"2026-06-21"`, which a `time.Time` field refuses, so it goes into a `string` or is read with `Row.Time`. Times are compared as `time.Time`, never as strings, since a DateTime64 keeps its scale (`…:00.000Z`).
+- The docs say which struct field types read every server's rows, and the live tests now hold to them. A Decimal goes into a `json.Number`, which reads the number newer servers send as well as the string a 0.3.0 or older server sends; the advice to use a `string` field or the `json:",string"` tag fit only 0.3.0 and older. A Date or Date32 is `"2026-06-21"`, which a `time.Time` field refuses, so it goes into a `string` or is read with `Row.Time`. Times are compared as `time.Time`, never as strings, since a DateTime64 keeps its scale (`…:00.000Z`).
 - `Query.Insert`, `InsertError` and `Event.Values` describe both servers. A record ClickHouse's parser refuses now refuses the whole call as a `400` `*APIError` (`clickhouse.rejected`, with the record named in the message), and nothing is published. Per-record rejections remain for a failed insert check, a missing dedupe id and a decline. A stream row holds an omitted column's evaluated `DEFAULT`, not `null`. No retry rule changed: a `400`, a `422` and a `500` with `retryable: false` are not resent, and a `503` waits out its `Retry-After`. Tests now pin each of these server answers.
 - The live tests run ClickHouse 26.8.34.13, the server's own test pin, where they ran 26.6.3.62: chtypes publishes no 26.6 build, so a server that validates ingest with chtypes can't validate ingest on 26.6. The tests probe which kind of server they face and assert that server's answer.
+
+## [0.2.0] - 2026-12-19
+
+### Breaking
+
+- `InsertResult.Duplicates` and `RecordResult.Duplicate` are removed. The server now checks dedupe ids after it has answered the ingest request ([Wave-RF/WaveHouse#1023](https://github.com/Wave-RF/WaveHouse/pull/1023)), so it no longer says which records were duplicates: a repeated id is accepted, counted under `Succeeded`, and written once. Against a current server both fields were always zero. An older server's record marked only as a duplicate, which it had accepted, now comes back with `OK` set, so every record has `OK` or an `Error`; that server still doesn't count it under `Succeeded`.
+
+### Streaming
+
+- A stream takes the server's resume point, a frame with an `id:` and no `data:`, which the server sends as a stream opens with no point of its own and after a replay it sent whole ([Wave-RF/WaveHouse#1011](https://github.com/Wave-RF/WaveHouse/pull/1011)). It moves the point the next reconnect sends as `Last-Event-ID` and delivers no event, so a stream that has delivered no live event since a replay is no longer sent that whole replay again when it reconnects.
+- A frame that can't be decoded is known by its place: its kind and its count among frames of that kind since the resume point, where a frame that moved the point is the first of its kind. The first failure at a place reconnects. A second failure there skips the frame and reports it to `OnDrop`, once for the place, which is remembered: a later failure there is skipped without a reconnect or a report. A frame there that decodes is delivered, since a replay can change between connections, and the places are forgotten when the resume point moves. A bad frame deep in a replay, where no frame carries an id, is now skipped instead of reconnecting each time the stream reaches it, and a stream gets past several in one replay. A replayed row no longer moves the resume point, and `OnDrop` reports an id only for a frame that carried one.
+- After a schema frame is skipped, each row is skipped too and reported to `OnDrop`, once for its place, until a schema frame that decodes. Before, such a row was delivered under the earlier column names, or, on a connection with none, ended it, so the stream reconnected forever and delivered nothing.
+- A stream that has been live and is refused with `401` on a reconnect waits one backoff, asks for its credential again and retries once; a second `401` before the stream is live again ends it, whatever failed in between. The server now ends a stream when its token expires and refuses a reconnect with an expired token ([Wave-RF/WaveHouse#1030](https://github.com/Wave-RF/WaveHouse/pull/1030)), and a token source that returns its cached token at the very expiry no longer loses the stream. The credential is asked for again from a `WithTokenSource`, or from a `WithHeaderFunc` whose `Authorization` no fixed token or operator key replaces; a header func that sets no `Authorization` costs one extra retry before the `401` ends the stream. A fixed `WithToken` or operator key still ends the stream at the first `401`.
+- `Event.ID` is documented as what it is: a live row's own id, or for a replayed row, which the server sends without one, the point the stream resumed from (`""` when there was none).
 
 ## [0.1.0] - 2026-11-17
 

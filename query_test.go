@@ -333,7 +333,7 @@ func TestQueryRetriesRead(t *testing.T) {
 	assert.Len(t, rec.requests(), 2)
 }
 
-// The field types Scan's doc recommends read a 0.2.x server's rows and those
+// The field types Scan's doc recommends read a 0.3.0 or older server's rows and those
 // of a server that renders with ClickHouse (Wave-RF/WaveHouse#882) alike.
 func TestScanFieldsForEveryServer(t *testing.T) {
 	type row struct {
@@ -347,7 +347,7 @@ func TestScanFieldsForEveryServer(t *testing.T) {
 		body string
 		f    float64
 	}{
-		"0.2.x":                  {`[{"price":"12345678901234567.0123456789","f":1.5,"day":"2026-06-21T00:00:00Z","ts":"2026-06-21T04:00:00Z"}]`, 1.5},
+		"0.3.0 or older":         {`[{"price":"12345678901234567.0123456789","f":1.5,"day":"2026-06-21T00:00:00Z","ts":"2026-06-21T04:00:00Z"}]`, 1.5},
 		"rendered by ClickHouse": {`[{"price":12345678901234567.0123456789,"f":"-inf","day":"2026-06-21","ts":"2026-06-21T04:00:00.000Z"}]`, math.Inf(-1)},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -371,11 +371,11 @@ func TestScanFieldsForEveryServer(t *testing.T) {
 		body string
 		dst  any
 	}{
-		"NaN into float64":       {`[{"v":"nan"}]`, &[]struct{ V float64 }{}},
-		"bare Date into time":    {`[{"v":"2026-06-21"}]`, &[]struct{ V time.Time }{}},
-		"Decimal into string":    {`[{"v":12.5}]`, &[]struct{ V string }{}},
-		"Decimal with ,string":   {`[{"v":12.5}]`, &[]quoted{}},
-		"0.2.x Decimal to float": {`[{"v":"12.5"}]`, &[]struct{ V float64 }{}},
+		"NaN into float64":                {`[{"v":"nan"}]`, &[]struct{ V float64 }{}},
+		"bare Date into time":             {`[{"v":"2026-06-21"}]`, &[]struct{ V time.Time }{}},
+		"Decimal into string":             {`[{"v":12.5}]`, &[]struct{ V string }{}},
+		"Decimal with ,string":            {`[{"v":12.5}]`, &[]quoted{}},
+		"0.3.0 or older Decimal to float": {`[{"v":"12.5"}]`, &[]struct{ V float64 }{}},
 	} {
 		err := newRecorder(t, reply(200, tc.body)).client(t).From("t").Scan(t.Context(), tc.dst)
 		require.ErrorContains(t, err, "decode response", name)

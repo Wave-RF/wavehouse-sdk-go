@@ -366,7 +366,7 @@ func ExampleQuery_Insert() {
 	} else if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Println(res.Succeeded, "published,", res.Duplicates, "duplicates")
+	fmt.Println(res.Succeeded, "published")
 }
 
 func ExampleQuery_Scan() {
@@ -396,7 +396,7 @@ func ExampleQuery_Scan() {
 
 // A Float field reads a sensor reading that can be NaN or infinite, which the
 // server sends as "nan", "inf" or "-inf". A Decimal goes into a json.Number,
-// which reads the number newer servers send and the string 0.2.x sent.
+// which reads the number newer servers send and the string 0.3.0 and older sent.
 func ExampleFloat() {
 	wh, err := wavehouse.New("http://localhost:8080", wavehouse.WithToken(os.Getenv("WAVEHOUSE_TOKEN")))
 	if err != nil {

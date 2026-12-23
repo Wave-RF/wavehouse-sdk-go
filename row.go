@@ -15,7 +15,7 @@ import (
 //     Int64 past 2^53 stays exact. Read it with [Row.Int64], [Row.Uint64] or
 //     [Row.Float64], or type-assert it and call its methods.
 //   - A Decimal is a number from Wave-RF/WaveHouse#882 on and a string on a
-//     0.2.x server, as is a 64-bit integer a server chose to quote. The
+//     0.3.0 or older server, as is a 64-bit integer a server chose to quote. The
 //     numeric accessors parse either, and [Row.String] returns its digits.
 //   - A Float32 or Float64 NaN or infinity is the string "nan", "inf" or
 //     "-inf"; [Row.Float64] reads it.
@@ -138,7 +138,7 @@ func (r Row) Uint64(col string) (uint64, error) {
 }
 
 // Float64 returns a floating-point column. A string is parsed, which is how a
-// 0.2.x server's Decimal is read, and how "nan", "inf" and "-inf" become a NaN
+// 0.3.0 or older server's Decimal is read, and how "nan", "inf" and "-inf" become a NaN
 // or an infinity. Converting a Decimal to float64 can lose digits, so keep its
 // text ([Row.String]) when it must stay exact.
 func (r Row) Float64(col string) (float64, error) {

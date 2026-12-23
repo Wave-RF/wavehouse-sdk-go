@@ -154,7 +154,7 @@ func TestAPIErrorExceptionCode(t *testing.T) {
 			`{"error":"x","code":"clickhouse.rejected","exception_code":"117"}`,
 			0, "x", "wavehouse: POST /v1/ingest: 400 clickhouse.rejected: x",
 		},
-		"none, as from a 0.2.x server": {
+		"none, as from a 0.3.0 or older server": {
 			`{"error":"unknown column \"x\" for table \"t\""}`,
 			0, `unknown column "x" for table "t"`, `wavehouse: POST /v1/ingest: 400: unknown column "x" for table "t"`,
 		},
